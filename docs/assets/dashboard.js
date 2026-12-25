@@ -1,792 +1,771 @@
-/* Local LLM Inference Benchmark — interactive dashboard.
- * Static: reads the embedded JSON dataset, renders with Plotly (plotly.min.js).
- * Every value comes from docs/data/current.json (generated). */
+/* NVIDIA A100 (80GB) Large-Scale (32B-72B) Open-Weight LLM Benchmark Dashboard.
+ * Fully static, client-side interactive Plotly rendering from embedded current.json. */
 "use strict";
 
-const RAW = document.getElementById("bench-data").textContent;
-const D = JSON.parse(RAW);
-
-const STATUS_COLOR = {
-  PASS: "#2e7d32", UNSTABLE: "#f9a825", FAIL: "#c62828",
-  TIMEOUT: "#c62828", EXCLUDED: "#9e9e9e",
-};
-const STATUS_SYMBOL = {
-  PASS: "circle", UNSTABLE: "diamond", FAIL: "x", TIMEOUT: "x", EXCLUDED: "circle-open",
-};
+const D = JSON.parse(document.getElementById("bench-data").textContent);
 
 const modelByArm = {};
 D.models.forEach((m) => { modelByArm[m.arm] = m; });
 
+const summaryByArm = {};
+D.summaries.forEach((s) => { summaryByArm[s.arm] = s; });
+
 const state = {
   cohort: "all",
   models: new Set(D.models.map((m) => m.arm)),
-  percentile: "p50",
-  shapeMetric: "ttft_p50",
-  shapeConcurrency: "all",
+  shapeMetric: "prefill_tps_mean",
+  taskCategory: "all",
+  taskModel: "all",
 };
 
 function m(arm) { return modelByArm[arm] || {}; }
-function visible(arm) {
-  const mm = m(arm);
-  if (!state.models.has(arm)) return false;
-  if (state.cohort === "mainstream" && mm.cohort !== "mainstream_8_9b") return false;
-  if (state.cohort === "spark" && mm.cohort !== "spark_reference") return false;
-  return true;
-}
-function name(arm) {
-  const mm = m(arm);
-  return mm.is_reference ? mm.display_name + " (REFERENCE / 4B)" : mm.display_name;
-}
-function color(arm) { return m(arm).color || "#888"; }
-function dashFor(arm) { return m(arm).is_reference ? "dash" : "solid"; }
-function markerFor(arm) { return m(arm).is_reference ? "circle-open" : "circle"; }
-function shortName(arm) {
-  const n = name(arm);
-  return n.replace(" (REFERENCE / 4B)", " (ref)");
+function s(arm) { return summaryByArm[arm] || {}; }
+function visibleArms() {
+  return D.models
+    .map((x) => x.arm)
+    .filter((arm) => {
+      if (!state.models.has(arm)) return false;
+      if (state.cohort !== "all" && m(arm).cohort !== state.cohort) return false;
+      return Boolean(summaryByArm[arm]);
+    });
 }
 
 function fmt(v, d = 1) {
-  if (v === null || v === undefined || Number.isNaN(v)) return "—";
+  if (v === null || v === undefined || Number.isNaN(Number(v))) return "—";
   return Number(v).toFixed(d);
 }
 
-const BASE_LAYOUT = {
-  paper_bgcolor: "#ffffff", plot_bgcolor: "#ffffff",
-  font: { family: "-apple-system, Segoe UI, Roboto, sans-serif", size: 12, color: "#1f2933" },
-  margin: { l: 60, r: 20, t: 30, b: 48 },
-  hoverlabel: { bgcolor: "#ffffff", bordercolor: "#cbd5e1", font: { size: 12 } },
-  legend: { orientation: "h", y: 1.08, x: 0, bgcolor: "rgba(0,0,0,0)" },
-};
-function axisGrid(axis) {
-  axis.showgrid = true; axis.gridcolor = "#eef1f4"; axis.zeroline = false;
-  axis.linecolor = "#cbd5e1"; axis.tickfont = { size: 11 };
-  return axis;
+function esc(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
 }
-function baseLayout(title, x, y) {
-  const l = JSON.parse(JSON.stringify(BASE_LAYOUT));
-  l.title = { text: title, font: { size: 14 }, x: 0, xanchor: "left" };
-  l.xaxis = axisGrid({ title: { text: x, font: { size: 12 } }, automargin: true });
-  l.yaxis = axisGrid({ title: { text: y, font: { size: 12 } }, automargin: true });
-  return l;
-}
-const CONFIG = { displaylogo: false, responsive: true, modeBarButtonsToRemove: ["lasso2d", "select2d"] };
 
-// ---- filter UI -------------------------------------------------------------
+const PLOT_CFG = { displaylogo: false, responsive: true, modeBarButtonsToRemove: ["lasso2d", "select2d"] };
+
+function baseLayout(title, xTitle, yTitle) {
+  return {
+    title: { text: title, font: { size: 14, color: "#0f172a" }, x: 0, xanchor: "left" },
+    paper_bgcolor: "#ffffff",
+    plot_bgcolor: "#ffffff",
+    font: { family: "-apple-system, BlinkMacSystemFont, Segoe UI, Roboto, sans-serif", size: 12, color: "#1e293b" },
+    margin: { l: 62, r: 22, t: 42, b: 52 },
+    hoverlabel: { bgcolor: "#ffffff", bordercolor: "#cbd5e1", font: { size: 12 } },
+    legend: { orientation: "h", y: 1.13, x: 0, bgcolor: "rgba(0,0,0,0)" },
+    xaxis: { title: { text: xTitle }, showgrid: true, gridcolor: "#eef2f6", zeroline: false, automargin: true },
+    yaxis: { title: { text: yTitle }, showgrid: true, gridcolor: "#eef2f6", zeroline: false, automargin: true },
+  };
+}
+
 function buildShell() {
   const navItems = [
-    ...(D.fresh ? [["Expanded tests", "fresh"]] : []),
-    ...(D.home_lab ? [["Home Lab", "home-lab"]] : []),
-    ...(D.controlled ? [["Paired tests", "controlled"]] : []), ["Serving overview", "overview"], ...(D.compact_capacity ? [["Compact 4B", "compact"]] : []), ["Capacity", "capacity"], ["Trade-off", "tradeoff"],
-    ["Open-loop", "openloop"], ["Workload shape", "shape"], ["Reliability", "reliability"],
-    ["Resources", "resources"], ["Sessions", "sessions"], ["Startup / soak", "startup"],
-    ["llama-bench", "llamabench"], ["Data", "data"],
+    ["Overview & Pareto", "overview"],
+    ["MLPerf Inference", "mlperf"],
+    ["Batch Scaling (1..8)", "batch"],
+    ["Workload Shapes", "shape"],
+    ["HBM2e & Power", "resources"],
+    ["BF16 vs NF4 Precision", "precision"],
+    ["16-Task Capability", "capability"],
+    ["Task Explorer", "explorer"],
+    ["Raw Data & Provenance", "data"],
   ];
-  const capNavItems = [
-    ["Coding overview", "cap-overview"], ["Direct coding", "cap-direct"],
-    ["SWE-bench", "cap-swe-verified"], ["DeepSWE", "cap-deepswe"],
-    ["Multilingual", "cap-swe-multilingual"], ["Terminal", "cap-terminal-bench"],
-    ["Frontier", "cap-frontier"], ["Failures", "cap-failures"],
-    ["Task explorer", "cap-explorer"],
-  ];
-  const nav = navItems.map(([t, id]) => `<a href="#${id}">${t}</a>`).join("") +
-    `<span class="navsep" title="Serving / coding split">·</span>` +
-    capNavItems.map(([t, id]) => `<a class="cap-link" href="#${id}">${t}</a>`).join("");
+
   const chips = D.models.map((mm) =>
-    `<button type="button" class="chip ${mm.is_reference ? "ref" : ""}" data-arm="${mm.arm}" aria-pressed="true">` +
-    `<span class="dot" style="background:${mm.color}"></span>${mm.display_name}</button>`).join("");
+    `<button type="button" class="chip ${mm.is_reference ? "ref" : ""}" data-arm="${esc(mm.arm)}" aria-pressed="true">` +
+    `<span class="dot" style="background:${esc(mm.color)}"></span>${esc(mm.display_name)}</button>`
+  ).join("");
+
+  const cohortOpts = [
+    `<option value="all">All Deployments (${D.models.length})</option>`,
+    ...Object.entries(D.cohorts || {}).map(([k, v]) => `<option value="${esc(k)}">${esc(v.title || k)}</option>`),
+  ].join("");
+
+  const hw = D.meta.hardware || {};
+  const sw = D.meta.software || {};
+  const bestCap = [...D.summaries].sort((a, b) => (b.tasks_recovered_pct - a.tasks_recovered_pct) || (b.bs8_output_tps - a.bs8_output_tps))[0] || {};
+  const bestTps = [...D.summaries].sort((a, b) => b.bs8_output_tps - a.bs8_output_tps)[0] || {};
+
   document.getElementById("app").innerHTML = `
   <div class="sticky-header">
-  <div class="topbar">
-    <h1>Home Lab LLM Benchmark</h1>
-    <nav>${nav}</nav>
-  </div>
-
+    <div class="topbar">
+      <h1>NVIDIA A100 (80GB) &middot; 32B&ndash;72B Open-Weight LLM Benchmark</h1>
+      <nav>${navItems.map(([t, id]) => `<a href="#${id}">${t}</a>`).join("")}</nav>
+    </div>
   </div>
   <main>
-    ${D.fresh ? '<section class="home-lab" id="fresh"></section>' : ""}
-    ${D.home_lab ? '<section class="home-lab" id="home-lab"></section>' : ""}
-    ${D.controlled ? '<section class="home-lab paired-tests" id="controlled"></section>' : ""}
-    <section id="overview"></section>
-  <div class="filterbar" role="group" aria-label="Full sweep controls">
-    <span><label for="f-cohort">Cohort</label>
-      <select id="f-cohort">
-        <option value="all">All</option>
-        <option value="mainstream">Mainstream 8-9B</option>
-        <option value="spark">Spark reference</option>
-      </select></span>
-    <span><label>Models</label></span>
-    <div class="modelchips" role="group" aria-label="Main capacity models">${chips}</div>
-    <span><label for="f-pct">Percentile</label>
-      <select id="f-pct"><option value="p50">p50</option><option value="p95">p95</option></select></span>
-    <button id="f-reset">Reset</button>
-  </div>
-    ${D.compact_capacity ? '<section id="compact"></section>' : ""}
-    <section id="capacity"></section>
-    <section id="tradeoff"></section>
-    <section id="openloop"></section>
-    <section id="shape"></section>
-    <section id="reliability"></section>
-    <section id="resources"></section>
-    <section id="sessions"></section>
-    <section id="startup"></section>
-    <section id="llamabench"></section>
-    <section id="data"></section>
-    <div class="cap-divider">
-      <h1>Coding / software-engineering capability</h1>
-      <p>Separate from serving performance. Direct coding (EvalPlus, LiveCodeBench) and agentic SWE
-      (SWE-bench, DeepSWE, Multilingual, Terminal-Bench) with mini-swe-agent. No combined score.</p>
+    <section id="hero" style="padding-top:1.1rem;">
+      <div class="home-lead">
+        <div>
+          <p class="home-kicker">DEDICATED FEATURE/A100 BRANCH &middot; ${esc(hw.gpu_name || "NVIDIA A100-SXM4-80GB")} (${fmt((hw.vram_total_mib || 81920) / 1024, 0)} GiB HBM2e)</p>
+          <h2 style="font-size:clamp(1.65rem,3.3vw,2.45rem);line-height:1.15;margin:0.35rem 0 0.75rem;">Scaling Open-Weight Evaluation from 32B Specialists to 72B Flagships</h2>
+          <p style="margin:0 0 0.75rem;color:#dbeafe;">
+            With 80 GiB of HBM2e memory and Ampere bfloat16 Tensor Cores, consumer 6&ndash;24 GiB ceilings disappear.
+            This benchmark compares <strong>32.8B to 72.7B</strong> open-weight models head-to-head across
+            batch concurrency (1&ndash;8), context/generation shapes (up to 2,048 prefill tokens), NVML power &amp; energy telemetry,
+            native <strong>16-bit BF16 vs 4-bit NF4</strong> precision, and <strong>16 verifiable multi-domain tasks</strong>.
+          </p>
+          <p style="margin:0;font-size:0.84rem;color:#a7dfd1;">
+            Stack: PyTorch ${esc(sw.torch || "")} &middot; CUDA ${esc(sw.cuda || "")} &middot;
+            Transformers ${esc(sw.transformers || "")} &middot; BitsAndBytes ${esc(sw.bitsandbytes || "")} &middot;
+            ${esc(sw.attention_backend || "Flash SDPA")}
+          </p>
+        </div>
+        <div style="background:rgba(255,255,255,0.07);border:1px solid rgba(255,255,255,0.16);border-radius:10px;padding:1rem 1.15rem;align-self:center;">
+          <div style="font-size:0.76rem;text-transform:uppercase;letter-spacing:0.06em;color:#a7dfd1;margin-bottom:0.45rem;">Measured A100 Highlights</div>
+          <div style="margin-bottom:0.65rem;">
+            <div style="font-size:1.35rem;font-weight:700;color:#fff;">${esc(bestCap.display_name || "—")}</div>
+            <div style="font-size:0.83rem;color:#e2e8f0;">Top 16-Task Capability: <strong>${fmt(bestCap.tasks_recovered_pct, 1)}%</strong> (${bestCap.tasks_recovered_pass || 0}/${bestCap.tasks_total || 16}) at ${fmt((bestCap.bs1_peak_vram_mib || 0) / 1024, 1)} GiB</div>
+          </div>
+          <div style="margin-bottom:0.65rem;">
+            <div style="font-size:1.2rem;font-weight:700;color:#fff;">${fmt(bestTps.bs8_output_tps, 1)} tok/s @ Batch=8</div>
+            <div style="font-size:0.83rem;color:#e2e8f0;">Peak Concurrent Throughput: <strong>${esc(bestTps.display_name || "—")}</strong> (${fmt(bestTps.batch_scaling_factor, 2)}&times; over Batch=1)</div>
+          </div>
+          <div style="font-size:0.8rem;color:#cbd5e1;">
+            ${D.summaries.length} deployments (${fmt(Math.min(...D.models.map((x) => x.params_b)), 1)}B&ndash;${fmt(Math.max(...D.models.map((x) => x.params_b)), 1)}B) &middot; 100% live NVML hardware measurements
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <div class="filterbar" role="group" aria-label="Model filters" style="margin-top:1rem;border:1px solid var(--border);border-radius:8px;">
+      <span><label for="f-cohort">Cohort</label>
+        <select id="f-cohort">${cohortOpts}</select>
+      </span>
+      <span><label>Deployments</label></span>
+      <div class="modelchips">${chips}</div>
+      <button id="f-reset" type="button">Reset Filters</button>
     </div>
-    <section id="cap-overview"></section>
-    <section id="cap-direct"></section>
-    <section id="cap-swe-verified"></section>
-    <section id="cap-deepswe"></section>
-    <section id="cap-swe-multilingual"></section>
-    <section id="cap-terminal-bench"></section>
-    <section id="cap-frontier"></section>
-    <section id="cap-failures"></section>
-    <section id="cap-explorer"></section>
-    <footer>Generated from results/current/ &middot; Plotly ${D.meta.plotly_version} (sha256 ${D.meta.plotly_sha256.slice(0, 12)}&hellip;) &middot; GPU-side energy is an estimate, not full-system power.</footer>
+
+    <section id="overview">
+      <h2>1. Deployment Scorecard &amp; Pareto Trade-offs</h2>
+      <p class="note">Every metric is measured directly on ${esc(hw.gpu_name || "NVIDIA A100-SXM4-80GB")}. Dashed card marks the unquantized 16-bit BF16 reference deployment (~62+ GiB HBM2e).</p>
+      <div id="overview-cards" class="cards" style="margin-bottom:1.1rem;"></div>
+      <div class="grid2">
+        <div id="chart-pareto-vram" class="chart"></div>
+        <div id="chart-pareto-speed" class="chart"></div>
+      </div>
+    </section>
+
+    <section id="mlperf">
+      <h2>2. Official MLPerf Inference (<code>mlcommons-loadgen 6.0</code>)</h2>
+      <p class="note">Executed via official MLCommons C++ LoadGen bindings (<code>Offline</code> coalesced batching, <code>SingleStream</code> sequential token latency, and <code>Server</code> Poisson open-loop arrivals with <code>FirstTokenComplete</code> TTFT &amp; TPOT tracking).</p>
+      <div class="grid2">
+        <div id="chart-mlperf-tps" class="chart"></div>
+        <div id="chart-mlperf-lat" class="chart"></div>
+      </div>
+      <div id="mlperf-table-wrap" class="datatable-wrap" style="margin-top:0.85rem;"></div>
+    </section>
+
+    <section id="batch">
+      <h2>3. Batch Concurrency Scaling (Batch Size 1 &rarr; 8)</h2>
+      <p class="note">Controlled token lengths (ISL = ${D.config.batch_capacity.isl || 128}, exact OSL = ${D.config.batch_capacity.osl || 128}). On 80 GiB HBM2e, even 70B&ndash;72B NF4 and 32B BF16 models execute concurrent batches without CPU offload.</p>
+      <div class="grid2">
+        <div id="chart-batch-tps" class="chart"></div>
+        <div id="chart-batch-decode" class="chart"></div>
+        <div id="chart-batch-ttft" class="chart"></div>
+        <div id="chart-batch-itl" class="chart"></div>
+      </div>
+    </section>
+
+    <section id="shape">
+      <h2>4. Context &amp; Workload Shape Analysis</h2>
+      <p class="note">Separates Ampere Tensor Core prefill scaling (up to 2,048 input tokens) from memory-bandwidth-bound autoregressive generation (up to 384 output tokens).</p>
+      <div class="filterline">
+        <label for="f-shape-metric">Metric:</label>
+        <select id="f-shape-metric">
+          <option value="prefill_tps_mean">Prefill Throughput (input tok/s)</option>
+          <option value="ttft_ms_mean">Time To First Token — TTFT (ms)</option>
+          <option value="stream_decode_tps_mean">Steady-State Decode Speed (tok/s)</option>
+          <option value="output_tps_mean">End-to-End Output Throughput (tok/s)</option>
+          <option value="j_per_output_token">GPU Energy per Output Token (J/tok)</option>
+        </select>
+      </div>
+      <div class="grid2">
+        <div id="chart-shape-main" class="chart"></div>
+        <div id="chart-shape-vram" class="chart"></div>
+      </div>
+    </section>
+
+    <section id="resources">
+      <h2>5. HBM2e Memory Footprint, Thermal &amp; Power Efficiency</h2>
+      <p class="note">Sampled at 10 Hz via NVML during active inference windows. Energy per output token integrates instantaneous board power (W) over generation time.</p>
+      <div class="grid2">
+        <div id="chart-res-vram" class="chart"></div>
+        <div id="chart-res-energy" class="chart"></div>
+      </div>
+    </section>
+
+    <section id="precision">
+      <h2>6. Precision Study: 4-bit NF4 vs Native 16-bit BF16 on Qwen2.5-32B-Instruct</h2>
+      <p class="note">Same checkpoint (<code>Qwen/Qwen2.5-32B-Instruct</code>, 32.76B params) evaluated in BitsAndBytes 4-bit NF4 versus unquantized native <code>torch.bfloat16</code> on the 80 GiB A100.</p>
+      <div id="precision-table-wrap" class="datatable-wrap" style="margin-bottom:0.9rem;"></div>
+      <div class="grid2">
+        <div id="chart-prec-tps" class="chart"></div>
+        <div id="chart-prec-vram" class="chart"></div>
+      </div>
+    </section>
+
+    <section id="capability">
+      <h2>7. Multi-Domain Capability Evaluation (16 Verifiable Tasks)</h2>
+      <p class="note">Deterministic greedy decoding across four domains: Bilingual JSON Schema Extraction (EN/ZH), Unit-Tested Python Engineering, Mathematical Reasoning, and Strict Structural Constraints. Compares strict raw adherence vs adapter recovery (stripping Markdown fences and <code>&lt;think&gt;</code> traces).</p>
+      <div class="grid2">
+        <div id="chart-cap-domains" class="chart"></div>
+        <div id="chart-cap-recovery" class="chart"></div>
+      </div>
+    </section>
+
+    <section id="explorer">
+      <h2>8. Per-Task Verdict &amp; Latency Explorer</h2>
+      <div class="filterline">
+        <label for="f-task-cat">Domain:</label>
+        <select id="f-task-cat">
+          <option value="all">All 4 Domains (16 tasks)</option>
+          <option value="json_extraction">Bilingual JSON Extraction</option>
+          <option value="code_generation">Executable Python Coding</option>
+          <option value="math_reasoning">Mathematical Reasoning</option>
+          <option value="instruction_following">Strict Instruction Constraints</option>
+        </select>
+        <label for="f-task-model">Deployment:</label>
+        <select id="f-task-model">
+          <option value="all">All Deployments</option>
+          ${D.models.map((mm) => `<option value="${esc(mm.arm)}">${esc(mm.display_name)}</option>`).join("")}
+        </select>
+      </div>
+      <div id="explorer-table" class="datatable-wrap"></div>
+    </section>
+
+    <section id="data">
+      <h2>9. Machine-Readable Summary Table &amp; Provenance</h2>
+      <div id="summary-table" class="datatable-wrap" style="margin-bottom:1rem;"></div>
+      <pre id="provenance-box" style="background:#f8fafc;border:1px solid var(--border);border-radius:8px;padding:0.85rem;font-size:0.78rem;overflow-x:auto;"></pre>
+    </section>
+
+    <footer>
+      NVIDIA A100-SXM4-80GB Benchmark (<code>feature/A100</code>) &middot; Generated from <code>results/current/a100-80gb/</code> &middot;
+      Plotly ${esc(D.meta.plotly_version)} &middot; All numbers measured directly on live hardware.
+    </footer>
   </main>`;
+
   const header = document.querySelector(".sticky-header");
   const topbar = header.querySelector(".topbar");
-  const headerResize = new ResizeObserver(() => {
-    const sticky = getComputedStyle(header).display === "contents" ? topbar : header;
-    document.documentElement.style.setProperty("--sticky-header-height", sticky.offsetHeight + "px");
+  const ro = new ResizeObserver(() => {
+    document.documentElement.style.setProperty("--sticky-header-height", (topbar.offsetHeight + 8) + "px");
   });
-  headerResize.observe(header);
-  headerResize.observe(topbar);
-  document.getElementById("f-cohort").addEventListener("change", (e) => { state.cohort = e.target.value; refresh(); });
-  document.getElementById("f-pct").addEventListener("change", (e) => { state.percentile = e.target.value; refresh(); });
-  document.getElementById("f-reset").addEventListener("click", () => {
-    state.cohort = "all"; state.models = new Set(D.models.map((x) => x.arm)); state.percentile = "p50";
-    document.getElementById("f-cohort").value = "all";
-    document.getElementById("f-pct").value = "p50";
+  ro.observe(topbar);
+
+  document.getElementById("f-cohort").addEventListener("change", (e) => {
+    state.cohort = e.target.value;
     refresh();
   });
-  document.querySelectorAll(".chip").forEach((el) => {
-    el.addEventListener("click", () => {
-      const arm = el.dataset.arm;
-      if (state.models.has(arm)) state.models.delete(arm); else state.models.add(arm);
+  document.getElementById("f-shape-metric").addEventListener("change", (e) => {
+    state.shapeMetric = e.target.value;
+    renderShape();
+  });
+  document.getElementById("f-task-cat").addEventListener("change", (e) => {
+    state.taskCategory = e.target.value;
+    renderExplorer();
+  });
+  document.getElementById("f-task-model").addEventListener("change", (e) => {
+    state.taskModel = e.target.value;
+    renderExplorer();
+  });
+  document.getElementById("f-reset").addEventListener("click", () => {
+    state.cohort = "all";
+    state.models = new Set(D.models.map((x) => x.arm));
+    document.getElementById("f-cohort").value = "all";
+    document.querySelectorAll(".chip").forEach((c) => {
+      c.classList.remove("off");
+      c.setAttribute("aria-pressed", "true");
+    });
+    refresh();
+  });
+  document.querySelectorAll(".chip").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const arm = btn.dataset.arm;
+      if (state.models.has(arm)) {
+        if (state.models.size === 1) return;
+        state.models.delete(arm);
+        btn.classList.add("off");
+        btn.setAttribute("aria-pressed", "false");
+      } else {
+        state.models.add(arm);
+        btn.classList.remove("off");
+        btn.setAttribute("aria-pressed", "true");
+      }
       refresh();
     });
   });
 }
-function syncChips() {
-  document.querySelectorAll(".chip").forEach((el) => {
-    const selected = state.models.has(el.dataset.arm);
-    el.classList.toggle("off", !selected);
-    el.setAttribute("aria-pressed", selected);
-  });
-}
 
-function plot(id, traces, layout, options = CONFIG) {
-  const host = document.getElementById(id);
-  let el = document.getElementById(id + "-chart");
-  if (traces.length === 0) {
-    if (el) Plotly.purge(el);
-    host.innerHTML = '<div class="note">No data for the current selection.</div>';
-    return;
-  }
-  if (el) {
-    Plotly.react(el, traces, layout, options);
-    return;
-  }
-  el = document.createElement("div");
-  el.id = id + "-chart"; el.className = "chart";
-  host.replaceChildren(el);
-  Plotly.newPlot(el, traces, layout, options);
-}
-
-// ---- Overview --------------------------------------------------------------
 function renderOverview() {
-  const md = D.meta;
-  const kpis = `
-    <div class="kpis">
-      <div class="kpi"><div class="v">${md.gpu.split(",")[0] || "—"}</div><div class="k">GPU</div></div>
-      <div class="kpi"><div class="v">${md.gpu.split(",")[2] || ""} MiB</div><div class="k">VRAM</div></div>
-      <div class="kpi"><div class="v">${md.quantization}</div><div class="k">Quantization</div></div>
-      <div class="kpi"><div class="v">${md.aiperf_version}</div><div class="k">AIPerf</div></div>
-      <div class="kpi"><div class="v">ctx ${md.context} / par ${md.parallel}</div><div class="k">Serving</div></div>
-    </div>`;
-  const cards = D.models.map((mm) => {
-    const cap = (D.capacity.aggregate || [])
-      .filter((c) => c.arm === mm.arm && c.concurrency === 1 && c.status === "PASS");
-    const c1 = cap[0] || {};
-    const peak = (D.capacity.aggregate || []).filter((c) => c.arm === mm.arm && c.status === "PASS")
-      .reduce((best, c) => ((c.output_tps || 0) > (best.output_tps || 0) ? c : best), {});
-    const rel = (D.reliability || []).filter((r) => r.arm === mm.arm);
-    const relOk = rel.length && rel.every((r) => (r.success_rate_pct || 0) >= 99.5);
-    const badge = mm.is_reference ? '<span class="badge">REFERENCE</span>' : "";
-    return `<div class="card ${mm.is_reference ? "ref" : ""}">
-      <h3>${mm.display_name}${badge}</h3>
-      <div class="row"><span class="k">Parameters</span><span>${mm.params_b}B</span></div>
-      <div class="row"><span class="k">Quantization</span><span>${mm.quantization}</span></div>
-      <div class="row"><span class="k">TTFT p50 @ c=1</span><span>${fmt(c1.ttft_p50)} ms</span></div>
-      <div class="row"><span class="k">Peak output tok/s</span><span>${fmt(peak.output_tps)}</span></div>
-      <div class="row"><span class="k">Peak VRAM</span><span>${fmt(peak.peak_vram_mib)} MiB</span></div>
-      <div class="row"><span class="k">Reliability gate</span><span>${rel.length ? (relOk ? "PASS" : "FAIL") : "—"}</span></div>
-    </div>`;
+  const arms = visibleArms();
+  document.getElementById("overview-cards").innerHTML = arms.map((arm) => {
+    const mm = m(arm);
+    const ss = s(arm);
+    return `
+      <div class="card ${mm.is_reference ? "ref" : ""}">
+        <h3>
+          <span class="dot" style="width:10px;height:10px;border-radius:50%;display:inline-block;background:${esc(mm.color)};margin-right:6px;"></span>
+          ${esc(mm.display_name)}
+          ${mm.is_reference ? '<span class="badge">BF16 REF</span>' : ""}
+        </h3>
+        <div class="row"><span class="k">Parameters / Quant</span><span><strong>${fmt(mm.params_b, 1)}B</strong> &middot; ${esc(mm.quantization)}</span></div>
+        <div class="row"><span class="k">Specialization</span><span>${esc(mm.specialization)}</span></div>
+        <div class="row"><span class="k">Peak VRAM (BS=1 / BS=8)</span><span>${fmt(ss.bs1_peak_vram_mib / 1024, 1)} / ${fmt(ss.bs8_peak_vram_mib / 1024, 1)} GiB</span></div>
+        <div class="row"><span class="k">Decode Speed (BS=1)</span><span><strong>${fmt(ss.bs1_decode_tps, 1)}</strong> tok/s</span></div>
+        <div class="row"><span class="k">Batch=8 Throughput</span><span><strong>${fmt(ss.bs8_output_tps, 1)}</strong> tok/s (${fmt(ss.batch_scaling_factor, 2)}&times;)</span></div>
+        <div class="row"><span class="k">16-Task Pass (Rec / Strict)</span><span><strong>${fmt(ss.tasks_recovered_pct, 1)}%</strong> / ${fmt(ss.tasks_strict_pct, 1)}%</span></div>
+      </div>`;
   }).join("");
-  document.getElementById("overview").innerHTML =
-    `<h2>Overview</h2><p class="note">Fixed-hardware deployment benchmark on ${md.gpu}. The full serving sweep covers the 8–9B cohort and Spark reference. ${D.compact_capacity ? "See the separate compact 4B short sweep below." : ""}</p>${kpis}<div class="cards">${cards}</div>`;
+
+  const tracesVram = arms.map((arm) => {
+    const mm = m(arm);
+    const ss = s(arm);
+    return {
+      x: [ss.bs1_peak_vram_mib / 1024],
+      y: [ss.tasks_recovered_pct],
+      text: [mm.display_name],
+      textposition: "top center",
+      mode: "markers+text",
+      name: mm.display_name,
+      marker: { size: 14, color: mm.color, symbol: mm.is_reference ? "diamond" : "circle" },
+      hovertemplate: `<b>${esc(mm.display_name)}</b><br>Peak VRAM (BS=1): %{x:.2f} GiB<br>Capability: %{y:.1f}%<extra></extra>`,
+    };
+  });
+  const lay1 = baseLayout("Capability Pass Rate vs Peak HBM2e Memory", "Peak VRAM at Batch=1 (GiB)", "16-Task Recovered Pass Rate (%)");
+  lay1.yaxis.range = [0, 108];
+  lay1.xaxis.range = [10, 84];
+  lay1.shapes = [24, 48, 80].map((g) => ({
+    type: "line", x0: g, x1: g, y0: 0, y1: 105,
+    line: { color: "#94a3b8", width: 1, dash: "dot" },
+  }));
+  Plotly.react("chart-pareto-vram", tracesVram, lay1, PLOT_CFG);
+
+  const tracesSpeed = arms.map((arm) => {
+    const mm = m(arm);
+    const ss = s(arm);
+    return {
+      x: [ss.bs8_output_tps],
+      y: [ss.tasks_recovered_pct],
+      text: [mm.display_name],
+      textposition: "top center",
+      mode: "markers+text",
+      name: mm.display_name,
+      marker: { size: 14, color: mm.color, symbol: mm.is_reference ? "diamond" : "circle" },
+      hovertemplate: `<b>${esc(mm.display_name)}</b><br>Batch=8 Throughput: %{x:.1f} tok/s<br>Capability: %{y:.1f}%<extra></extra>`,
+    };
+  });
+  const lay2 = baseLayout("Capability Pass Rate vs Concurrent Batch=8 Throughput", "Batch=8 Aggregate Output Throughput (tok/s)", "16-Task Recovered Pass Rate (%)");
+  lay2.yaxis.range = [0, 108];
+  Plotly.react("chart-pareto-speed", tracesSpeed, lay2, PLOT_CFG);
 }
 
+function renderBatch() {
+  const arms = visibleArms();
+  const rows = D.batch_capacity.aggregate;
 
-function renderCompact() {
-  const run = D.compact_capacity;
-  if (!run) return;
-
-  const {models, protocol, aggregate} = run;
-  const chosen = protocol.concurrency.includes(2) ? 2 : protocol.concurrency[0];
-  const host = document.getElementById("compact");
-  host.innerHTML = `
-    <h2>Compact 4B capacity comparison</h2>
-    <p class="note">${run.quantization} · ${run.image} · context ${protocol.ctx_size}, ${protocol.parallel} server slots ·
-      ${protocol.requests_per_cell} requests per repeat · ${protocol.repeats} repeats · ${protocol.output_tokens} output tokens.
-      Latency percentiles and peak VRAM are averaged across repeats. <a href="results.md#compact-4b-short-capacity">Protocol and results</a>.</p>
-    <div class="grid2"><div id="compact-throughput"></div><div id="compact-ttft"></div></div>
-    <div class="filterline">
-      <label for="compact-concurrency">Table concurrency</label>
-      <select id="compact-concurrency">${protocol.concurrency.map((c) =>
-        `<option value="${c}"${c === chosen ? " selected" : ""}>${c}</option>`).join("")}</select>
-    </div>
-    <div class="datatable-wrap" tabindex="0" role="region" aria-label="Compact model results">
-      <table class="datatable" id="compact-table">
-        <thead><tr><th scope="col">Model</th><th scope="col">TTFT p50 (ms)</th><th scope="col">TTFT p95 (ms)</th>
-          <th scope="col">Output tok/s</th><th scope="col">Peak VRAM (MiB)</th>
-          <th scope="col">Successful</th><th scope="col">Status</th></tr></thead><tbody></tbody>
-      </table>
-    </div>`;
-
-  const draw = (id, title, unit, field) => {
-    const traces = models.map((model) => {
-      const byConcurrency = new Map(aggregate.filter((r) => r.arm === model.arm)
-        .map((r) => [r.concurrency, r]));
-      const rows = protocol.concurrency.map((c) => byConcurrency.get(c));
+  function makeSeries(field, yLabel, title, divId) {
+    const traces = arms.map((arm) => {
+      const mm = m(arm);
+      const sub = rows.filter((r) => r.arm === arm).sort((a, b) => a.batch_size - b.batch_size);
       return {
-        name: model.display_name, mode: "lines+markers", type: "scatter",
-        line: {color: model.color, width: 2.5},
-        marker: {size: 8},
-        x: protocol.concurrency,
-        y: rows.map((r) => r?.status === "PASS" ? r[field] : null),
-        customdata: rows.map((r) => [r?.successful_requests, r?.attempted_requests]),
-        hovertemplate: `Concurrent requests %{x}<br>%{y:.1f} ${unit}<br>Successful %{customdata[0]}/%{customdata[1]}<extra>%{fullData.name}</extra>`,
+        x: sub.map((r) => r.batch_size),
+        y: sub.map((r) => r[field]),
+        mode: "lines+markers",
+        name: mm.display_name,
+        line: { color: mm.color, width: 2.3, dash: mm.is_reference ? "dash" : "solid" },
+        marker: { size: 8, color: mm.color },
       };
     });
-    const axisLabel = field === "ttft_p50" ? "p50 (ms, log scale)" : unit;
-    const layout = baseLayout(title, "Concurrent requests", axisLabel);
-    layout.xaxis.tickvals = protocol.concurrency;
-    if (field === "ttft_p50") {
-      const ticks = [50, 100, 200, 500, 1000, 2000];
-      Object.assign(layout.yaxis, {type: "log", tickvals: ticks, ticktext: ticks.map(String)});
-    } else {
-      layout.yaxis.rangemode = "tozero";
-    }
-    layout.legend = {orientation: "h", x: 0, y: -0.26};
-    layout.margin.b = 105;
-    plot(id, traces, layout);
-  };
-  draw("compact-throughput", "Output throughput", "tok/s", "output_tps");
-  draw("compact-ttft", "First-token latency", "ms", "ttft_p50");
-
-  const updateTable = (concurrency) => {
-    host.querySelector("tbody").innerHTML = models.map((model) => {
-      const row = aggregate.find((r) => r.arm === model.arm && r.concurrency === concurrency);
-      const metric = (key, digits) => fmt(row?.status === "PASS" ? row[key] : null, digits);
-      const status = row?.status || "EXCLUDED";
-      const requests = row?.attempted_requests ? `${row.successful_requests}/${row.attempted_requests}` : "—";
-      return `<tr><th scope="row">${model.display_name}</th><td>${metric("ttft_p50")}</td>
-        <td>${metric("ttft_p95")}</td><td>${metric("output_tps")}</td><td>${metric("peak_vram_mib", 0)}</td>
-        <td>${requests}</td><td class="st-${status}">${row?.status || "No run"}</td></tr>`;
-    }).join("");
-  };
-  document.getElementById("compact-concurrency").addEventListener("change", (e) => updateTable(Number(e.target.value)));
-  updateTable(chosen);
-}
-
-// ---- Capacity --------------------------------------------------------------
-function capSeries(metric, aggField) {
-  // metric in {output_tps, request_tps, ttft_p50, ttft_p95, latency_p50, latency_p95}
-  const traces = [];
-  D.models.forEach((mm) => {
-    if (!visible(mm.arm)) return;
-    const rows = (D.capacity.aggregate || [])
-      .filter((c) => c.arm === mm.arm)
-      .sort((a, b) => a.concurrency - b.concurrency);
-    const valid = rows.filter((c) => c.status === "PASS");
-    const invalid = rows.filter((c) => c.status !== "PASS");
-    if (valid.length) {
-      const xs = valid.map((c) => c.concurrency);
-      const ys = valid.map((c) => c[aggField]);
-      const errs = valid.map((c) => (c[aggField + "_ci"] != null ? c[aggField + "_ci"] : null));
-      traces.push({
-        type: "scatter", mode: "lines+markers", name: name(mm.arm),
-        x: xs, y: ys, line: { color: mm.color, dash: dashFor(mm.arm), width: 2 },
-        marker: { color: mm.color, symbol: markerFor(mm.arm), size: 8 },
-        error_y: { type: "data", array: errs, visible: true, thickness: 1, color: mm.color },
-        hovertemplate: `<b>${name(mm.arm)}</b><br>c=%{x}<br>${aggField.replace("_", " ")}: %{y:.2f}<extra></extra>`,
-      });
-    }
-    if (invalid.length) {
-      traces.push({
-        type: "scatter", mode: "markers", name: name(mm.arm) + " (invalid)",
-        x: invalid.map((c) => c.concurrency), y: invalid.map((c) => c[aggField]),
-        marker: { color: invalid.map((c) => STATUS_COLOR[c.status]), symbol: "x", size: 10 },
-        showlegend: false,
-        hovertemplate: `<b>${name(mm.arm)}</b><br>c=%{x}<br>status: %{customdata}<extra></extra>`,
-        customdata: invalid.map((c) => c.status),
-      });
-    }
-    // raw repeats
-    const reps = (D.capacity.repeats || [])
-      .filter((r) => r.arm === mm.arm && r.status === "PASS");
-    if (reps.length) {
-      const repField = { output_tps: "output_tps", request_tps: "request_tps",
-        ttft_p50: "ttft_p50", ttft_p95: "ttft_p95", latency_p50: "latency_p50", latency_p95: "latency_p95" }[metric];
-      traces.push({
-        type: "scatter", mode: "markers", name: name(mm.arm) + " (repeats)",
-        x: reps.map((r) => r.concurrency), y: reps.map((r) => r[repField]),
-        marker: { color: mm.color, symbol: "circle-open", size: 5, opacity: 0.5 },
-        showlegend: false,
-        hovertemplate: `<b>${name(mm.arm)}</b><br>c=%{x} rep<br>${metric}: %{y:.2f}<extra></extra>`,
-      });
-    }
-  });
-  return traces;
-}
-
-function renderCapacity() {
-  const p = state.percentile;
-  const host = document.getElementById("capacity");
-  const items = [
-    ["cap-output", "Output throughput vs concurrency", "output_tps", "output tokens/s"],
-    ["cap-request", "Request throughput vs concurrency", "request_tps", "requests/s"],
-    ["cap-ttft", `TTFT ${p} vs concurrency`, `ttft_${p}`, "TTFT (ms)"],
-    ["cap-lat", `E2E latency ${p} vs concurrency`, `latency_${p}`, "E2E latency (ms)"],
-  ];
-  host.innerHTML = `<h2>Capacity</h2>
-    <p class="note">Mean with 95% CI error bars; open points show the individual repeats. Invalid (UNSTABLE/FAIL) cells are marked with &times;, not connected.</p>
-    <div class="grid2">${items.map(([id, t, m, y]) => `<div id="${id}"></div>`).join("")}</div>`;
-  items.forEach(([id, t, metric, y]) => {
-    plot(id, capSeries(metric, metric), baseLayout(t, "concurrency", y));
-  });
-}
-
-// ---- Trade-off -------------------------------------------------------------
-function paretoFrontier(points) {
-  // Pareto-optimal set where "better" = higher x (throughput) AND lower y (latency).
-  // A dominates B iff A.x >= B.x AND A.y <= B.y, with at least one strict inequality.
-  const pts = points.slice().sort((a, b) => a.x - b.x || b.y - a.y);
-  const frontier = [];
-  pts.forEach((p) => {
-    const dominated = frontier.some((f) =>
-      f.x >= p.x && f.y <= p.y && (f.x > p.x || f.y < p.y));
-    if (!dominated) {
-      const filtered = frontier.filter((f) =>
-        !(p.x >= f.x && p.y <= f.y && (p.x > f.x || p.y < f.y)));
-      filtered.push(p);
-      frontier.length = 0;
-      frontier.push(...filtered);
-    }
-  });
-  frontier.sort((a, b) => a.x - b.x);
-  return frontier;
-}
-
-function renderTradeoff() {
-  const host = document.getElementById("tradeoff");
-  const primary = D.models.filter((mm) => mm.cohort === "mainstream_8_9b");
-  const traces = [];
-  D.models.forEach((mm) => {
-    if (!visible(mm.arm)) return;
-    const rows = (D.capacity.aggregate || []).filter((c) => c.arm === mm.arm && c.status === "PASS");
-    const x = rows.map((c) => c.request_tps);
-    const y = rows.map((c) => c.ttft_p50);
-    traces.push({
-      type: "scatter", mode: "markers+lines", name: name(mm.arm),
-      x, y, line: { color: mm.color, dash: dashFor(mm.arm), width: 1.5 },
-      marker: { color: mm.color, symbol: markerFor(mm.arm), size: 10 },
-      customdata: rows.map((c) => [c.concurrency, c.output_tps, c.ttft_p50, c.ttft_p95,
-        c.latency_p50, c.latency_p95, c.peak_vram_mib, c.pass_runs, c.status]),
-      hovertemplate: `<b>${name(mm.arm)}</b><br>c=%{customdata[0]}<br>req/s=%{x:.3f}<br>output tok/s=%{customdata[1]:.1f}<br>TTFT p50=%{customdata[2]:.1f} ms p95=%{customdata[3]:.1f} ms<br>E2E p50=%{customdata[4]:.1f} p95=%{customdata[5]:.1f}<br>VRAM=%{customdata[6]:.0f} MiB<br>repeats=%{customdata[7]}<extra></extra>`,
-    });
-  });
-  // Pareto frontier per primary model
-  primary.forEach((mm) => {
-    if (!visible(mm.arm)) return;
-    const rows = (D.capacity.aggregate || []).filter((c) => c.arm === mm.arm && c.status === "PASS")
-      .map((c) => ({ x: c.request_tps, y: c.ttft_p50 })).filter((p) => p.x != null && p.y != null);
-    const fr = paretoFrontier(rows);
-    if (fr.length > 1) {
-      traces.push({
-        type: "scatter", mode: "lines", name: mm.display_name + " Pareto",
-        x: fr.map((p) => p.x), y: fr.map((p) => p.y),
-        line: { color: mm.color, dash: "dot", width: 1 }, showlegend: false,
-      });
-    }
-  });
-  const lay = baseLayout("TTFT p50 vs request throughput (further right = higher throughput; lower = lower latency)",
-    "request throughput (req/s)", "TTFT p50 (ms)");
-  const host2 = document.createElement("div"); host2.innerHTML =
-    `<h2>Latency / throughput trade-off</h2>
-    <p class="note">Each point is one concurrency level. Further right = higher throughput; lower = lower latency. Dotted line: Pareto frontier of the 8-9B cohort only — Spark is excluded from size-matched ranking and shown as an open/dashed reference.</p>
-    <div id="tradeoff-ttft"></div>`;
-  host.innerHTML = host2.innerHTML;
-  plot("tradeoff-ttft", traces, lay);
-}
-
-// ---- Open-loop -------------------------------------------------------------
-function renderOpenloop() {
-  const host = document.getElementById("openloop");
-  const hasSLO = Object.keys(D.config.slo_profiles || {}).length > 0;
-  const sloNote = hasSLO ? ""
-    : "No SLO profiles are configured, so these show transport-level request throughput and transport success rate (not SLO goodput).";
-  host.innerHTML = `<h2>Open-loop</h2>
-    <p class="note">Offered Poisson load vs achieved request throughput. y=x is ideal. Achieved below the offer near/above 1.0 shows saturation. ${sloNote}</p>
-    <div class="grid2"><div id="ol-offered"></div><div id="ol-achieved"></div></div>
-    <div class="grid2"><div id="ol-frac"></div><div id="ol-ttft"></div></div>`;
-  const ol = D.open_loop || [];
-  const traces1 = [], traces2 = [], traces3 = [], traces4 = [];
-  D.models.forEach((mm) => {
-    if (!visible(mm.arm)) return;
-    const rows = ol.filter((r) => r.arm === mm.arm).sort((a, b) => a.load_fraction - b.load_fraction);
-    if (!rows.length) return;
-    traces1.push({
-      type: "scatter", mode: "lines+markers", name: name(mm.arm),
-      x: rows.map((r) => r.offered_rps), y: rows.map((r) => r.achieved_rps),
-      line: { color: mm.color, dash: dashFor(mm.arm) },
-      marker: { color: mm.color, symbol: markerFor(mm.arm) },
-    });
-    traces2.push({
-      type: "scatter", mode: "lines+markers", name: name(mm.arm),
-      x: rows.map((r) => r.load_fraction), y: rows.map((r) => r.achieved_rps),
-      line: { color: mm.color, dash: dashFor(mm.arm) },
-      marker: { color: mm.color, symbol: markerFor(mm.arm) },
-    });
-    traces3.push({
-      type: "scatter", mode: "lines+markers", name: name(mm.arm),
-      x: rows.map((r) => r.load_fraction),
-      y: rows.map((r) => (r.error_rate_pct == null ? null : 100 - r.error_rate_pct)),
-      line: { color: mm.color, dash: dashFor(mm.arm) },
-      marker: { color: mm.color, symbol: markerFor(mm.arm) },
-    });
-    traces4.push({
-      type: "scatter", mode: "lines+markers", name: name(mm.arm),
-      x: rows.map((r) => r.load_fraction), y: rows.map((r) => r.ttft_p95),
-      line: { color: mm.color, dash: dashFor(mm.arm) },
-      marker: { color: mm.color, symbol: markerFor(mm.arm) },
-    });
-  });
-  const maxx = Math.max(0, ...ol.filter((r) => visible(r.arm)).map((r) => r.offered_rps || 0));
-  const ideal = { type: "scatter", mode: "lines", name: "ideal (y=x)",
-    x: [0, maxx], y: [0, maxx], line: { color: "#9ca3af", dash: "dot", width: 1 },
-    hoverinfo: "skip" };
-  const l1 = baseLayout("Offered vs achieved request throughput", "offered RPS", "achieved RPS");
-  plot("ol-offered", [ideal, ...traces1], l1);
-  plot("ol-achieved", traces2, baseLayout("Achieved request throughput vs load fraction", "load fraction (x capacity)", "achieved RPS"));
-  const l3 = baseLayout("Transport success rate vs offered load", "load fraction", "transport success (%)");
-  l3.yaxis.range = [0, 105];
-  plot("ol-frac", traces3, l3);
-  plot("ol-ttft", traces4, baseLayout("TTFT p95 vs offered load", "load fraction", "TTFT p95 (ms)"));
-}
-
-// ---- Workload shape --------------------------------------------------------
-function renderShape() {
-  const host = document.getElementById("shape");
-  const concs = [...new Set((D.shape || []).map((r) => r.concurrency))].sort((a, b) => a - b);
-  const cOptions = concs.map((c) => `<option value="${c}">c=${c}</option>`).join("");
-  host.innerHTML = `<h2>Workload shape</h2>
-    <p class="note">Heatmap of metric by workload profile at one concurrency level. Invalid cells (UNSTABLE/TIMEOUT/FAIL, e.g. Spark at ISL &ge; 256) are overlaid with their status symbol.</p>
-    <p>
-      <label>Metric</label>
-      <select id="shape-metric">
-        <option value="ttft_p50">TTFT p50 (ms)</option>
-        <option value="output_tps">Output tok/s</option>
-        <option value="latency_p50">E2E latency p50 (ms)</option>
-        <option value="peak_vram_mib">Peak VRAM (MiB)</option>
-      </select>
-      <label style="margin-left:1rem">Concurrency</label>
-      <select id="shape-c">${cOptions}</select>
-    </p>
-    <div id="shape-heat"></div>`;
-  const draw = () => {
-    const metric = document.getElementById("shape-metric").value;
-    const c = document.getElementById("shape-c").value;
-    const arms = D.models.filter((mm) => visible(mm.arm)).map((mm) => mm.arm);
-    const profOrder = Object.keys(D.config.shape_profiles || {});
-    const rows = (D.shape || []).filter((r) => arms.includes(r.arm)
-      && String(r.concurrency) === c);
-    if (!rows.length) { document.getElementById("shape-heat").innerHTML = '<div class="note">No data.</div>'; return; }
-    // one cell = one (arm, profile, concurrency); no averaging.
-    const cell = {};
-    rows.forEach((r) => {
-      cell[r.arm + "|" + r.profile] = { v: r[metric], st: r.status };
-    });
-    const yLabels = arms.map((a) => name(a));
-    const z = [], text = [], status = [];
-    arms.forEach((arm) => {
-      const zr = [], tr = [], sr = [];
-      profOrder.forEach((prof) => {
-        const cc = cell[arm + "|" + prof];
-        if (!cc) { zr.push(null); tr.push(""); sr.push(null); return; }
-        zr.push(cc.v);
-        tr.push(`${name(arm)}<br>${prof} (ISL ${D.config.shape_profiles[prof].isl}/OSL ${D.config.shape_profiles[prof].osl})<br>c=${c}<br>${metric}: ${fmt(cc.v)}<br>status: ${cc.st}`);
-        sr.push(cc.st);
-      });
-      z.push(zr); text.push(tr); status.push(sr);
-    });
-    // invalid-cell overlays use categorical profile + model names (no index coords).
-    const ix = [], iy = [], isym = [], icol = [];
-    arms.forEach((arm, i) => profOrder.forEach((prof, j) => {
-      const st = status[i][j];
-      if (st && st !== "PASS") {
-        ix.push(prof); iy.push(name(arm));
-        isym.push(STATUS_SYMBOL[st] || "x"); icol.push(STATUS_COLOR[st] || "#c62828");
-      }
-    }));
-    const traces = [{
-      type: "heatmap", z, x: profOrder, y: yLabels, text,
-      hoverinfo: "text", colorscale: "YlGnBu", showscale: true,
-      colorbar: { title: { text: metric } },
-    }];
-    if (ix.length) {
-      traces.push({
-        type: "scatter", mode: "markers",
-        x: ix, y: iy,
-        marker: { color: icol, symbol: isym, size: 13,
-          line: { color: "#fff", width: 1 } },
-        showlegend: false, hoverinfo: "skip",
-      });
-    }
-    const lay = baseLayout("Workload shape heatmap", "profile", "model");
-    lay.xaxis.tickangle = -25;
-    plot("shape-heat", traces, lay);
-  };
-  document.getElementById("shape-metric").addEventListener("change", draw);
-  document.getElementById("shape-c").addEventListener("change", draw);
-  document.getElementById("shape-c").value = String(concs[0]);
-  draw();
-}
-
-// ---- Reliability -----------------------------------------------------------
-function renderReliability() {
-  const host = document.getElementById("reliability");
-  host.innerHTML = `<h2>Reliability</h2>
-    <p class="note">Observed success rate with Wilson 95% interval. The operational threshold (${D.config.reliability_threshold_pct}%) is shown as a vertical line. 200/200 does not prove true reliability is exactly 100%.</p>
-    <div id="rel-dot"></div>`;
-  const rows = (D.reliability || []).filter((r) => visible(r.arm));
-  const labels = rows.map((r) => `${shortName(r.arm)} · c=${r.concurrency}`);
-  const x = rows.map((r) => r.success_rate_pct);
-  const low = rows.map((r) => r.wilson_low);
-  const high = rows.map((r) => r.wilson_high);
-  const traces = [{
-    type: "scatter", mode: "markers", x, y: labels,
-    error_x: { type: "data", symmetric: false, array: high.map((h, i) => h - x[i]),
-      arrayminus: x.map((xx, i) => xx - low[i]), color: "#9ca3af", thickness: 1.5 },
-    marker: { color: rows.map((r) => color(r.arm)), symbol: rows.map((r) => markerFor(r.arm)), size: 9 },
-    customdata: rows.map((r) => [r.attempted, r.successful, r.failed, r.error_types]),
-    hovertemplate: `<b>%{y}</b><br>success %{x:.2f}%<br>attempted=%{customdata[0]} successful=%{customdata[1]} failed=%{customdata[2]}<br>errors=%{customdata[3]}<extra></extra>`,
-  }];
-  const lay = baseLayout("Reliability (Wilson 95% CI)", "observed success %", "");
-  lay.xaxis.range = [Math.min(...low.map((v) => v - 0.5)), 100.5];
-  const thresh = D.config.reliability_threshold_pct;
-  lay.shapes = [{
-    type: "line", x0: thresh, x1: thresh, y0: -0.5, y1: labels.length - 0.5,
-    line: { color: "#b91c1c", dash: "dash", width: 1.5 },
-  }];
-  lay.annotations = [{ x: thresh, y: labels.length - 0.2, xref: "x", yref: "y",
-    text: `threshold ${thresh}%`, showarrow: false, font: { size: 11, color: "#b91c1c" }, xanchor: "left" }];
-  plot("rel-dot", traces, lay);
-}
-
-// ---- Resources -------------------------------------------------------------
-function renderResources() {
-  const host = document.getElementById("resources");
-  host.innerHTML = `<h2>Resource / efficiency</h2>
-    <p class="note">GPU-side energy is an estimate (integral of nvidia-smi power sampling), not full-system energy. Spark appears here as a fixed-hardware cross-cohort reference.</p>
-    <div class="grid2"><div id="res-vram"></div><div id="res-eff"></div></div>
-    <div class="grid2"><div id="res-energy"></div><div id="res-power"></div></div>`;
-  const cap = D.capacity.aggregate || [];
-  // peak VRAM per model (max over concurrency, PASS cells)
-  const vramRows = [];
-  D.models.forEach((mm) => {
-    if (!visible(mm.arm)) return;
-    const rows = cap.filter((c) => c.arm === mm.arm && c.status === "PASS");
-    if (!rows.length) return;
-    const peak = rows.reduce((b, c) => ((c.peak_vram_mib || 0) > (b.peak_vram_mib || 0) ? c : b));
-    vramRows.push({ arm: mm.arm, vram: peak.peak_vram_mib });
-  });
-  const vramTrace = {
-    type: "bar", x: vramRows.map((r) => name(r.arm)), y: vramRows.map((r) => r.vram),
-    marker: { color: vramRows.map((r) => color(r.arm)) },
-    hovertemplate: `<b>%{x}</b><br>peak VRAM %{y:.0f} MiB<extra></extra>`,
-  };
-  plot("res-vram", [vramTrace], baseLayout("Peak VRAM", "model", "MiB"));
-
-  // efficiency scatter: x=VRAM, y=peak output tok/s
-  const effRows = [];
-  D.models.forEach((mm) => {
-    if (!visible(mm.arm)) return;
-    const rows = cap.filter((c) => c.arm === mm.arm && c.status === "PASS");
-    if (!rows.length) return;
-    const peak = rows.reduce((b, c) => ((c.output_tps || 0) > (b.output_tps || 0) ? c : b));
-    effRows.push({ arm: mm.arm, vram: peak.peak_vram_mib, tps: peak.output_tps,
-      concurrency: peak.concurrency, params_b: mm.params_b, quantization: mm.quantization,
-      role: mm.is_reference ? "reference (4B)" : "primary (8-9B)" });
-  });
-  const effTrace = {
-    type: "scatter", mode: "markers+text", textposition: "top center",
-    x: effRows.map((r) => r.vram), y: effRows.map((r) => r.tps),
-    text: effRows.map((r) => shortName(r.arm)),
-    marker: { color: effRows.map((r) => color(r.arm)),
-      symbol: effRows.map((r) => markerFor(r.arm)), size: 13 },
-    customdata: effRows.map((r) => [r.params_b, r.concurrency, r.quantization, r.role]),
-    hovertemplate: `<b>${"%{text}"}</b><br>VRAM %{x:.0f} MiB<br>output %{y:.1f} tok/s @ c=%{customdata[1]}<br>params %{customdata[0]}B · %{customdata[2]} · %{customdata[3]}<extra></extra>`,
-  };
-  plot("res-eff", [effTrace], baseLayout("Output tok/s vs peak VRAM (efficiency)", "VRAM (MiB)", "output tokens/s"));
-
-  // energy per output token (from repeats, PASS)
-  const rep = D.capacity.repeats || [];
-  const enRows = [];
-  D.models.forEach((mm) => {
-    if (!visible(mm.arm)) return;
-    const rows = rep.filter((r) => r.arm === mm.arm && r.status === "PASS" && r.gpu_j_per_output_token != null);
-    if (!rows.length) return;
-    const v = rows.reduce((a, b) => a + b.gpu_j_per_output_token, 0) / rows.length;
-    enRows.push({ arm: mm.arm, v });
-  });
-  if (enRows.length) {
-    plot("res-energy", [{
-      type: "bar", x: enRows.map((r) => name(r.arm)), y: enRows.map((r) => r.v),
-      marker: { color: enRows.map((r) => color(r.arm)) },
-      hovertemplate: `<b>%{x}</b><br>%{y:.3f} J/output token<extra></extra>`,
-    }], baseLayout("GPU-side energy per output token (estimate)", "model", "J/token"));
-  } else {
-    document.getElementById("res-energy").innerHTML = '<div class="note">No energy telemetry.</div>';
+    const lay = baseLayout(title, "Batch Size (ISL=128, OSL=128)", yLabel);
+    lay.xaxis.tickvals = [1, 2, 4, 8];
+    Plotly.react(divId, traces, lay, PLOT_CFG);
   }
-  // power
-  const powRows = [];
-  D.models.forEach((mm) => {
-    if (!visible(mm.arm)) return;
-    const rows = cap.filter((c) => c.arm === mm.arm && c.status === "PASS" && c.peak_power_w != null);
-    if (!rows.length) return;
-    powRows.push({ arm: mm.arm, v: Math.max(...rows.map((r) => r.peak_power_w)) });
-  });
-  plot("res-power", [{
-    type: "bar", x: powRows.map((r) => name(r.arm)), y: powRows.map((r) => r.v),
-    marker: { color: powRows.map((r) => color(r.arm)) },
-    hovertemplate: `<b>%{x}</b><br>peak %{y:.1f} W<extra></extra>`,
-  }], baseLayout("Peak GPU power", "model", "W"));
+
+  makeSeries("output_tps_mean", "Tokens / sec", "Aggregate Output Throughput vs Batch Size", "chart-batch-tps");
+  makeSeries("stream_decode_tps_mean", "Tokens / sec / stream", "Per-Stream Decode Throughput vs Batch Size", "chart-batch-decode");
+  makeSeries("ttft_ms_mean", "TTFT (ms)", "Time To First Token (TTFT) vs Batch Size", "chart-batch-ttft");
+  makeSeries("itl_ms_mean", "ITL (ms / token)", "Inter-Token Decode Latency (ITL) vs Batch Size", "chart-batch-itl");
 }
 
-// ---- Sessions --------------------------------------------------------------
-function renderSessions() {
-  const host = document.getElementById("sessions");
-  host.innerHTML = `<h2>Sessions</h2>
-    <p class="note">Multi-turn TTFT p50 by prompt caching (3-turn sessions, 64-token outputs). cache_prompt=true avoids re-prefilling the history.</p>
-    <div id="ses"></div>`;
-  const traces = [];
-  ["nocache", "cache"].forEach((cm) => {
-    const xs = [], ys = [], colors = [];
-    D.models.forEach((mm) => {
-      if (!visible(mm.arm)) return;
-      const r = (D.sessions || []).find((s) => s.arm === mm.arm && s.cache_mode === cm);
-      if (r && r.ttft_p50 != null) { xs.push(mm.arm); ys.push(r.ttft_p50); colors.push(mm.color); }
-    });
-    traces.push({
-      type: "bar", name: cm === "cache" ? "cache_prompt=true" : "cache_prompt=false",
-      x: xs.map((a) => name(a)), y: ys, marker: { color: colors },
-      hovertemplate: `<b>%{x}</b><br>${cm} TTFT p50 %{y:.1f} ms<extra></extra>`,
-    });
+function renderShape() {
+  const arms = visibleArms();
+  const order = D.config.shape_order;
+  const profiles = D.config.shape_profiles;
+  const xLabels = order.map((k) => (profiles[k] && profiles[k].label) ? profiles[k].label : k);
+  const metricMeta = {
+    prefill_tps_mean: ["Prefill Throughput (input tok/s)", "Prefill Speed Across Context & Output Shapes"],
+    ttft_ms_mean: ["TTFT (ms)", "Prefill Time To First Token Across Shapes"],
+    stream_decode_tps_mean: ["Decode Speed (tok/s)", "Steady-State Autoregressive Decode Speed"],
+    output_tps_mean: ["End-to-End Output Throughput (tok/s)", "End-to-End Output Throughput Across Shapes"],
+    j_per_output_token: ["Energy (Joules / output tok)", "Measured GPU Energy Cost per Output Token"],
+  }[state.shapeMetric];
+
+  const tracesMain = arms.map((arm) => {
+    const mm = m(arm);
+    const byP = {};
+    D.shape.aggregate.filter((r) => r.arm === arm).forEach((r) => { byP[r.profile] = r; });
+    return {
+      x: xLabels,
+      y: order.map((p) => (byP[p] ? byP[p][state.shapeMetric] : null)),
+      type: "bar",
+      name: mm.display_name,
+      marker: { color: mm.color },
+    };
   });
-  plot("ses", traces, Object.assign(baseLayout("Multi-turn TTFT p50", "model", "TTFT p50 (ms)"), { barmode: "group" }));
+  const lay1 = baseLayout(metricMeta[1], "Workload Shape Profile", metricMeta[0]);
+  lay1.barmode = "group";
+  Plotly.react("chart-shape-main", tracesMain, lay1, PLOT_CFG);
+
+  const tracesVram = arms.map((arm) => {
+    const mm = m(arm);
+    const byP = {};
+    D.shape.aggregate.filter((r) => r.arm === arm).forEach((r) => { byP[r.profile] = r; });
+    return {
+      x: xLabels,
+      y: order.map((p) => (byP[p] ? byP[p].peak_vram_mib / 1024 : null)),
+      type: "bar",
+      name: mm.display_name,
+      marker: { color: mm.color },
+    };
+  });
+  const lay2 = baseLayout("Peak HBM2e Memory Across Context Shapes", "Workload Shape Profile", "Peak VRAM (GiB)");
+  lay2.barmode = "group";
+  Plotly.react("chart-shape-vram", tracesVram, lay2, PLOT_CFG);
 }
 
-// ---- Startup / soak --------------------------------------------------------
-function renderStartup() {
-  const host = document.getElementById("startup");
-  host.innerHTML = `<h2>Startup / soak</h2>
-    <p class="note">Startup: cold start to first token, all 3 repeats (not statistics from 3 samples). Soak: 600 s sustained-load summary.</p>
-    <div class="grid2"><div id="start-dot"></div><div id="soak-sum"></div></div>`;
-  // startup strip
-  const traces = [];
-  D.models.forEach((mm) => {
-    if (!visible(mm.arm)) return;
-    const rows = (D.startup || []).filter((s) => s.arm === mm.arm);
-    traces.push({
-      type: "scatter", mode: "markers", name: name(mm.arm),
-      x: rows.map((r) => r.cold_start_ms),
-      y: rows.map(() => name(mm.arm)),
-      marker: { color: mm.color, symbol: markerFor(mm.arm), size: 10 },
-      hovertemplate: `<b>${name(mm.arm)}</b><br>rep %{customdata[0]}: cold start %{x:.0f} ms (ready %{customdata[1]:.0f}, first token %{customdata[2]:.0f})<extra></extra>`,
-      customdata: rows.map((r) => [r.repeat, r.ready_ms, r.first_token_ms]),
-    });
-  });
-  plot("start-dot", traces, baseLayout("Cold start to first token (3 repeats)", "ms", "model"));
+function renderResources() {
+  const arms = visibleArms();
+  const names = arms.map((a) => m(a).display_name);
 
-  // soak summary
-  const soakRows = (D.soak || []).filter((s) => visible(s.arm));
-  const soakTrace = {
-    type: "bar", x: soakRows.map((s) => name(s.arm)),
-    y: soakRows.map((s) => s.output_tps),
-    marker: { color: soakRows.map((s) => color(s.arm)) },
-    customdata: soakRows.map((s) => [s.error_rate_pct, s.peak_power_w, s.peak_temp_c]),
-    hovertemplate: `<b>%{x}</b><br>sustained output %{y:.1f} tok/s<br>error %{customdata[0]}%<br>power %{customdata[1]:.1f} W, temp %{customdata[2]:.0f} C<extra></extra>`,
+  const tr1 = {
+    x: names,
+    y: arms.map((a) => s(a).resident_vram_mib / 1024),
+    type: "bar",
+    name: "Resident Weights (GiB)",
+    marker: { color: "#64748b" },
   };
-  plot("soak-sum", [soakTrace], baseLayout("Soak: sustained output tok/s (600 s @ 0.75x)", "model", "output tokens/s"));
+  const tr2 = {
+    x: names,
+    y: arms.map((a) => s(a).bs8_peak_vram_mib / 1024),
+    type: "bar",
+    name: "Batch=8 Peak VRAM (GiB)",
+    marker: { color: arms.map((a) => m(a).color) },
+  };
+  const lay1 = baseLayout("Resident Weights vs Batch=8 Peak HBM2e Footprint (80 GiB Ceiling)", "Deployment", "HBM2e Memory (GiB)");
+  lay1.barmode = "group";
+  lay1.yaxis.range = [0, 85];
+  lay1.shapes = [{ type: "line", x0: -0.5, x1: names.length - 0.5, y0: 80, y1: 80, line: { color: "#dc2626", width: 1.5, dash: "dash" } }];
+  Plotly.react("chart-res-vram", [tr1, tr2], lay1, PLOT_CFG);
+
+  const bs1Map = {};
+  const bs8Map = {};
+  D.batch_capacity.aggregate.forEach((r) => {
+    if (r.batch_size === 1) bs1Map[r.arm] = r;
+    if (r.batch_size === 8) bs8Map[r.arm] = r;
+  });
+  const e1 = {
+    x: names,
+    y: arms.map((a) => (bs1Map[a] ? bs1Map[a].j_per_output_token : null)),
+    type: "bar",
+    name: "Batch=1 (J/tok)",
+    marker: { color: "#94a3b8" },
+  };
+  const e8 = {
+    x: names,
+    y: arms.map((a) => (bs8Map[a] ? bs8Map[a].j_per_output_token : null)),
+    type: "bar",
+    name: "Batch=8 (J/tok)",
+    marker: { color: arms.map((a) => m(a).color) },
+  };
+  const lay2 = baseLayout("Amortized GPU Energy per Output Token: Batch=1 vs Batch=8", "Deployment", "Joules / Output Token (lower is better)");
+  lay2.barmode = "group";
+  Plotly.react("chart-res-energy", [e1, e8], lay2, PLOT_CFG);
 }
 
-// ---- llama-bench -----------------------------------------------------------
-function renderLlamaBench() {
-  const host = document.getElementById("llamabench");
-  const rows = (D.llama_bench || []).filter((r) => visible(r.arm));
-  if (!rows.length) { host.innerHTML = "<h2>llama-bench</h2><p class='note'>No microbenchmark data (Spark fork has no llama-bench binary).</p>"; return; }
-  host.innerHTML = `<h2>llama-bench (raw engine microbenchmark)</h2>
-    <p class="note"><b>Raw engine microbenchmark — not AIPerf end-to-end serving.</b></p>
-    <div id="lb"></div>`;
-  const names = rows.map((r) => name(r.arm));
-  plot("lb", [
-    { type: "bar", name: "pp512 (prompt processing)", orientation: "h",
-      x: rows.map((r) => r.pp512), y: names, marker: { color: "#0072b2" } },
-    { type: "bar", name: "tg128 (generation)", orientation: "h",
-      x: rows.map((r) => r.tg128), y: names, marker: { color: "#009e73" } },
-  ], Object.assign(baseLayout("llama-bench pp512 / tg128", "tokens/s", "model"), { barmode: "group" }));
+function renderPrecision() {
+  const wrap = document.getElementById("precision-table-wrap");
+  if (!summaryByArm.qwen25_32b || !summaryByArm.qwen25_32b_bf16) {
+    wrap.innerHTML = `<p class="note">Precision pair (<code>qwen25_32b</code> &amp; <code>qwen25_32b_bf16</code>) pending completion.</p>`;
+    return;
+  }
+  const nf4 = summaryByArm.qwen25_32b;
+  const bf16 = summaryByArm.qwen25_32b_bf16;
+  wrap.innerHTML = `
+    <table class="datatable">
+      <thead>
+        <tr>
+          <th>Deployment Arm</th><th>Precision</th><th>Cold Load (s)</th>
+          <th>Resident VRAM (GiB)</th><th>Batch=1 Peak (GiB)</th><th>Batch=8 Peak (GiB)</th>
+          <th>BS=1 Decode (tok/s)</th><th>BS=8 Output (tok/s)</th><th>16-Task Strict</th><th>16-Task Recovered</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${[nf4, bf16].map((r) => `
+          <tr>
+            <td><strong>${esc(r.display_name)}</strong></td>
+            <td>${esc(r.quantization)} (${esc(r.compute_dtype)})</td>
+            <td>${fmt(r.load_time_s, 1)}s</td>
+            <td>${fmt(r.resident_vram_mib / 1024, 2)}</td>
+            <td>${fmt(r.bs1_peak_vram_mib / 1024, 2)}</td>
+            <td>${fmt(r.bs8_peak_vram_mib / 1024, 2)}</td>
+            <td><strong>${fmt(r.bs1_decode_tps, 2)}</strong></td>
+            <td><strong>${fmt(r.bs8_output_tps, 2)}</strong></td>
+            <td>${fmt(r.tasks_strict_pct, 1)}% (${r.tasks_strict_pass}/${r.tasks_total})</td>
+            <td><strong>${fmt(r.tasks_recovered_pct, 1)}%</strong> (${r.tasks_recovered_pass}/${r.tasks_total})</td>
+          </tr>`).join("")}
+      </tbody>
+    </table>`;
+
+  const pairArms = ["qwen25_32b", "qwen25_32b_bf16"];
+  const tTraces = pairArms.map((arm) => {
+    const mm = m(arm);
+    const sub = D.batch_capacity.aggregate.filter((r) => r.arm === arm).sort((a, b) => a.batch_size - b.batch_size);
+    return {
+      x: sub.map((r) => `Batch ${r.batch_size}`),
+      y: sub.map((r) => r.output_tps_mean),
+      type: "bar",
+      name: mm.display_name,
+      marker: { color: mm.color },
+    };
+  });
+  const layT = baseLayout("Qwen2.5-32B Throughput: 4-bit NF4 vs Native 16-bit BF16", "Batch Concurrency", "Aggregate Output Throughput (tok/s)");
+  layT.barmode = "group";
+  Plotly.react("chart-prec-tps", tTraces, layT, PLOT_CFG);
+
+  const vTraces = pairArms.map((arm) => {
+    const mm = m(arm);
+    const sub = D.batch_capacity.aggregate.filter((r) => r.arm === arm).sort((a, b) => a.batch_size - b.batch_size);
+    return {
+      x: sub.map((r) => `Batch ${r.batch_size}`),
+      y: sub.map((r) => r.peak_vram_mib / 1024),
+      type: "bar",
+      name: mm.display_name,
+      marker: { color: mm.color },
+    };
+  });
+  const layV = baseLayout("Qwen2.5-32B HBM2e Memory: 4-bit NF4 vs Native 16-bit BF16", "Batch Concurrency", "Peak HBM2e Memory (GiB)");
+  layV.barmode = "group";
+  layV.yaxis.range = [0, 84];
+  Plotly.react("chart-prec-vram", vTraces, layV, PLOT_CFG);
 }
 
-// ---- Raw data --------------------------------------------------------------
-function renderData() {
-  const host = document.getElementById("data");
-  const cap = D.capacity.aggregate || [];
-  host.innerHTML = `<h2>Data</h2>
-    <p class="note">Curated aggregate. Raw repeats live in <code>results/current/&lt;cohort&gt;/&lt;suite&gt;/repeats.tsv</code>. Downloads: <a href="data/current.json">current.json</a>.</p>
-    <div class="datatable-wrap"><table class="datatable" id="dtable"><thead></thead><tbody></tbody></table></div>`;
-  const cols = ["arm", "concurrency", "status", "ttft_p50", "ttft_p95", "latency_p50", "latency_p95",
-    "request_tps", "output_tps", "peak_vram_mib", "error_rate_pct"];
-  const thead = `<tr><th>Model</th>${cols.slice(1).map((c) => `<th>${c}</th>`).join("")}</tr>`;
-  document.querySelector("#dtable thead").innerHTML = thead;
-  const rows = cap.filter((c) => visible(c.arm));
-  const body = rows.map((c) =>
-    `<tr><td>${name(c.arm)}</td>${cols.slice(1).map((k) =>
-      k === "status" ? `<td class="st-${c.status}">${c.status}</td>` : `<td>${fmt(c[k])}</td>`).join("")}</tr>`).join("");
-  document.querySelector("#dtable tbody").innerHTML = body;
+function renderCapability() {
+  const arms = visibleArms();
+  const cats = [
+    ["json_extraction", "Bilingual JSON"],
+    ["code_generation", "Python Coding"],
+    ["math_reasoning", "Math Reasoning"],
+    ["instruction_following", "Strict Constraints"],
+  ];
+
+  const domainTraces = arms.map((arm) => {
+    const mm = m(arm);
+    const byC = {};
+    D.tasks.summary.filter((r) => r.arm === arm).forEach((r) => { byC[r.category] = r; });
+    return {
+      x: cats.map((c) => c[1]),
+      y: cats.map((c) => (byC[c[0]] ? byC[c[0]].recovered_pct : 0)),
+      type: "bar",
+      name: mm.display_name,
+      marker: { color: mm.color },
+    };
+  });
+  const lay1 = baseLayout("Domain Accuracy Breakdown (Recovered Pass Rate %)", "Capability Domain", "Pass Rate (%)");
+  lay1.barmode = "group";
+  lay1.yaxis.range = [0, 108];
+  Plotly.react("chart-cap-domains", domainTraces, lay1, PLOT_CFG);
+
+  const names = arms.map((a) => m(a).display_name);
+  const trStrict = {
+    x: names,
+    y: arms.map((a) => s(a).tasks_strict_pct),
+    type: "bar",
+    name: "Strict Raw Output",
+    marker: { color: "#94a3b8" },
+  };
+  const trRec = {
+    x: names,
+    y: arms.map((a) => s(a).tasks_recovered_pct),
+    type: "bar",
+    name: "Recovered (Fence / <think> Stripped)",
+    marker: { color: arms.map((a) => m(a).color) },
+  };
+  const lay2 = baseLayout("Contract Sensitivity: Strict Raw Output vs Adapter Recovery", "Deployment", "Overall 16-Task Pass Rate (%)");
+  lay2.barmode = "group";
+  lay2.yaxis.range = [0, 108];
+  Plotly.react("chart-cap-recovery", [trStrict, trRec], lay2, PLOT_CFG);
 }
 
-// ---- render all ------------------------------------------------------------
+function renderExplorer() {
+  const rows = D.tasks.details.filter((r) => {
+    if (state.taskCategory !== "all" && r.category !== state.taskCategory) return false;
+    if (state.taskModel !== "all" && r.arm !== state.taskModel) return false;
+    return state.models.has(r.arm);
+  });
+  document.getElementById("explorer-table").innerHTML = `
+    <table class="datatable">
+      <thead>
+        <tr>
+          <th>Deployment</th><th>Task ID</th><th>Domain</th><th>Task Title</th>
+          <th>Strict</th><th>Recovered</th><th>&lt;think&gt;</th>
+          <th>In / Out Toks</th><th>TTFT (ms)</th><th>Latency (s)</th><th>Speed (tok/s)</th><th>Verifier Note</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${rows.map((r) => `
+          <tr>
+            <td><strong>${esc(m(r.arm).display_name || r.arm)}</strong></td>
+            <td><code>${esc(r.task_id)}</code></td>
+            <td>${esc(r.category)}</td>
+            <td style="text-align:left;">${esc(r.title)}</td>
+            <td class="${r.strict_pass ? "st-PASS" : "st-FAIL"}">${r.strict_pass ? "PASS" : "FAIL"}</td>
+            <td class="${r.recovered_pass ? "st-PASS" : "st-FAIL"}">${r.recovered_pass ? "PASS" : "FAIL"}</td>
+            <td>${r.emitted_thinking ? "Yes" : "No"}</td>
+            <td>${r.input_tokens} / ${r.output_tokens}</td>
+            <td>${fmt(r.ttft_ms, 1)}</td>
+            <td>${fmt(r.latency_s, 2)}s</td>
+            <td>${fmt(r.output_tps, 1)}</td>
+            <td style="text-align:left;"><code>${esc(r.note)}</code></td>
+          </tr>`).join("")}
+      </tbody>
+    </table>`;
+}
+
+function renderDataAndProvenance() {
+  const arms = visibleArms();
+  document.getElementById("summary-table").innerHTML = `
+    <table class="datatable">
+      <thead>
+        <tr>
+          <th>Deployment</th><th>Upstream Repo</th><th>Params</th><th>Quant</th>
+          <th>Load (s)</th><th>BS=1 VRAM (MiB)</th><th>BS=8 VRAM (MiB)</th>
+          <th>BS=1 TTFT (ms)</th><th>BS=1 Decode (tok/s)</th><th>BS=8 Output (tok/s)</th>
+          <th>Strict (%)</th><th>Recovered (%)</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${arms.map((arm) => {
+          const ss = s(arm);
+          return `
+            <tr>
+              <td><strong>${esc(ss.display_name)}</strong></td>
+              <td style="text-align:left;"><code>${esc(ss.upstream_repo)}</code></td>
+              <td>${fmt(ss.params_b, 2)}B</td>
+              <td>${esc(ss.quantization)}</td>
+              <td>${fmt(ss.load_time_s, 1)}</td>
+              <td>${fmt(ss.bs1_peak_vram_mib, 0)}</td>
+              <td>${fmt(ss.bs8_peak_vram_mib, 0)}</td>
+              <td>${fmt(ss.bs1_ttft_ms, 1)}</td>
+              <td>${fmt(ss.bs1_decode_tps, 2)}</td>
+              <td><strong>${fmt(ss.bs8_output_tps, 2)}</strong></td>
+              <td>${fmt(ss.tasks_strict_pct, 1)}%</td>
+              <td><strong>${fmt(ss.tasks_recovered_pct, 1)}%</strong></td>
+            </tr>`;
+        }).join("")}
+      </tbody>
+    </table>`;
+
+  document.getElementById("provenance-box").textContent = JSON.stringify(D.meta, null, 2);
+}
+
+function renderMlperf() {
+  const arms = visibleArms();
+  const rows = ((D.mlperf && D.mlperf.scenarios) || []).filter((r) => arms.includes(r.arm));
+  const wrap = document.getElementById("mlperf-table-wrap");
+  if (!rows.length) {
+    wrap.innerHTML = `<p class="note">MLPerf LoadGen scenario rows will appear once completed.</p>`;
+    return;
+  }
+
+  const scenDefs = [
+    ["Offline", "#0072B2"],
+    ["Server", "#009E73"],
+    ["SingleStream", "#E69F00"],
+  ];
+  const tpsTraces = scenDefs.map(([sc, col]) => ({
+    x: arms.map((a) => m(a).display_name),
+    y: arms.map((a) => {
+      const hit = rows.find((r) => r.arm === a && r.scenario === sc);
+      return hit ? hit.tokens_per_sec : null;
+    }),
+    type: "bar",
+    name: `MLPerf ${sc}`,
+    marker: { color: col },
+  }));
+  const lay1 = baseLayout("MLPerf LoadGen Token Throughput by Scenario", "Deployment", "Tokens / sec");
+  lay1.barmode = "group";
+  Plotly.react("chart-mlperf-tps", tpsTraces, lay1, PLOT_CFG);
+
+  const latTraces = [
+    {
+      x: arms.map((a) => m(a).display_name),
+      y: arms.map((a) => (rows.find((r) => r.arm === a && r.scenario === "SingleStream") || {}).ttft_p90_ms ?? null),
+      type: "bar",
+      name: "SingleStream p90 TTFT (ms)",
+      marker: { color: "#7542A8" },
+    },
+    {
+      x: arms.map((a) => m(a).display_name),
+      y: arms.map((a) => (rows.find((r) => r.arm === a && r.scenario === "Server") || {}).ttft_p90_ms ?? null),
+      type: "bar",
+      name: "Server p90 TTFT (ms)",
+      marker: { color: "#56B4E9" },
+    },
+    {
+      x: arms.map((a) => m(a).display_name),
+      y: arms.map((a) => (rows.find((r) => r.arm === a && r.scenario === "SingleStream") || {}).tpot_p90_ms ?? null),
+      type: "bar",
+      name: "SingleStream p90 TPOT (ms/tok)",
+      marker: { color: "#D55E00" },
+    },
+  ];
+  const lay2 = baseLayout("MLPerf p90 First-Token (TTFT) & Per-Token (TPOT) Latencies", "Deployment", "Latency (ms)");
+  lay2.barmode = "group";
+  Plotly.react("chart-mlperf-lat", latTraces, lay2, PLOT_CFG);
+
+  wrap.innerHTML = `
+    <table class="datatable">
+      <thead>
+        <tr>
+          <th>Deployment</th><th>Scenario</th><th>Queries</th><th>Tokens/s</th><th>Samples/s</th>
+          <th>p90 E2E (ms)</th><th>p90 TTFT (ms)</th><th>p90 TPOT (ms)</th>
+          <th>TTFT SLO (&le;2s)</th><th>TPOT SLO (&le;200ms)</th><th>Peak VRAM (GiB)</th><th>Avg Power (W)</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${rows.map((r) => `
+          <tr>
+            <td><strong>${esc(m(r.arm).display_name || r.arm)}</strong></td>
+            <td><code>${esc(r.scenario)}</code></td>
+            <td>${r.queries}</td>
+            <td><strong>${fmt(r.tokens_per_sec, 2)}</strong></td>
+            <td>${fmt(r.samples_per_sec, 3)}</td>
+            <td>${fmt(r.latency_p90_ms, 1)}</td>
+            <td>${r.scenario === "Offline" ? "—" : fmt(r.ttft_p90_ms, 1)}</td>
+            <td>${r.scenario === "Offline" ? "—" : fmt(r.tpot_p90_ms, 1)}</td>
+            <td class="${r.slo_ttft_met ? "st-PASS" : "st-FAIL"}">${r.scenario === "Offline" ? "N/A" : (r.slo_ttft_met ? "MET" : "EXCEEDED")}</td>
+            <td class="${r.slo_tpot_met ? "st-PASS" : "st-FAIL"}">${r.scenario === "Offline" ? "N/A" : (r.slo_tpot_met ? "MET" : "EXCEEDED")}</td>
+            <td>${fmt(r.peak_vram_mib / 1024, 2)}</td>
+            <td>${fmt(r.avg_power_w, 1)}</td>
+          </tr>`).join("")}
+      </tbody>
+    </table>`;
+}
+
 function refresh() {
-  syncChips();
   renderOverview();
-  renderCapacity();
-  renderTradeoff();
-  renderOpenloop();
+  renderMlperf();
+  renderBatch();
   renderShape();
-  renderReliability();
   renderResources();
-  renderSessions();
-  renderStartup();
-  renderLlamaBench();
-  renderData();
+  renderPrecision();
+  renderCapability();
+  renderExplorer();
+  renderDataAndProvenance();
 }
 
 buildShell();
-renderCompact();
 refresh();

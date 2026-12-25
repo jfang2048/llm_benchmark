@@ -1,683 +1,732 @@
-"""Capacity benchmark runner for the active primary cohort.
+#!/usr/bin/env python3
+"""NVIDIA A100 (80GB) >=32B Open-Weight Benchmark Runner.
 
-Registry-driven: the arm list, ports, containers, GGUFs and chat templates come
-from configs/models.json via bench.config/bench.models; the sweep parameters
-come from configs/benchmark.json. Serves each model with the pinned upstream
-llama.cpp image using identical flags (fairness: same engine, same resource
-policy, same quantization IQ4_XS), runs AIPerf as the client, and writes
-repeats.tsv + aggregate.tsv + manifest.json under results/current/<suite>/.
+Executes three reproducible benchmark suites per >=32B model deployment:
+  1. batch_capacity  - Token-controlled (ISL=128, OSL=128) batch concurrency sweep
+                       across batch_size in [1, 2, 4, 8] with exact TTFT, prefill tok/s,
+                       inter-token latency (ITL), steady-state decode tok/s, aggregate
+                       output tok/s, and 10 Hz NVML GPU power/energy/VRAM telemetry.
+  2. shape           - Context and generation shape sweep (128->128, 512->192,
+                       2048->128, 256->384) isolating prefill scaling vs decode cost.
+  3. tasks           - 16 deterministic multi-domain capability tasks (bilingual EN/ZH
+                       JSON extraction with strict vs fence/think recovery, unit-tested
+                       Python coding, mathematical reasoning, and strict instruction
+                       constraints).
 
-Usage:
-    python3 -m bench.runner [--suite capacity] [--dry-run]
+Each model arm runs in an isolated child process (`--single-arm <arm>`) so CUDA driver
+contexts and HBM2e allocations return to 0 MiB between models. Curated TSV and JSON
+artifacts are checkpointed after each model under `results/current/a100-80gb/`.
 """
 import argparse
+import csv
+import datetime as dt
+import gc
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-from . import config, results, workload
-from .serving import Telemetry, gpu_vram, oom_check, start_server, wait_for_temperature
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-ROOT = config.ROOT
-MODEL_DIR = Path(os.environ.get("MODEL_DIR", ROOT / "models"))
-IMAGE = os.environ.get("LLAMA_UPSTREAM_IMAGE", "llama-cpp-upstream:v0.4.0")
-# AIPerf is expected on PATH; override with AIPERF=/path/to/aiperf if not.
-AIPERF = os.environ.get("AIPERF", "aiperf")
-RESULT_ROOT = ROOT / "results" / "current"
+from bench import config, mlperf, stats, tasks, telemetry  # noqa: E402
 
-# Common serving policy (identical across the cohort; documented in the manifest).
-CTX_SIZE = int(os.environ.get("CTX_SIZE", "4096"))
-PARALLEL = int(os.environ.get("PARALLEL", "2"))
-N_GPU_LAYERS = os.environ.get("N_GPU_LAYERS", "999")
-SERVING_FLAGS = [
-    "--ctx-size", str(CTX_SIZE), "--parallel", str(PARALLEL),
-    "--cont-batching", "--metrics", "--n-gpu-layers", N_GPU_LAYERS,
-]
+OUT_DIR = ROOT / "results" / "current" / "a100-80gb"
 
-# Client / gate parameters (canonical values, see configs/benchmark.json).
-CONNECTION_REUSE = os.environ.get("CONNECTION_REUSE", "never")
-REQUEST_TIMEOUT = int(os.environ.get("REQUEST_TIMEOUT", "180"))
-CELL_TIMEOUT = int(os.environ.get("CELL_TIMEOUT", "900"))
-COOLDOWN = int(os.environ.get("COOLDOWN", "5"))
-MAX_START_TEMP_C = int(os.environ.get("MAX_START_TEMP_C", "70"))
-THERMAL_LIMIT_C = int(os.environ.get("THERMAL_LIMIT_C", "85"))
-VRAM_LIMIT_MIB = int(os.environ.get("VRAM_LIMIT_MIB", "6000"))
-STARTUP_TIMEOUT = int(os.environ.get("STARTUP_TIMEOUT", "300"))
-# Concurrency used for the rate-based (open-loop/soak) suites: high enough that
-# the server is not artificially serialized, matching the capacity sweep max.
-RATE_CONC = int(os.environ.get("RATE_CONC", "8"))
+SYNTHETIC_PASSAGE = (
+    "Large-scale transformer inference on high-bandwidth HBM2e memory systems separates "
+    "into two distinct hardware regimes: compute-bound prefill and memory-bandwidth-bound "
+    "autoregressive decoding. During prefill, batched matrix multiplications saturate "
+    "Ampere Tensor Cores across thousands of tokens in parallel. During decoding, each "
+    "generated token streams model weights and key-value cache blocks from HBM2e into SRAM, "
+    "making effective memory bandwidth, weight quantization format, and batch concurrency "
+    "the primary determinants of token throughput and energy efficiency per token. "
+)
 
 
-def log(msg):
-    print(f"[{time.strftime('%F %T')}] {msg}", flush=True)
+def _utc_now():
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def sh(*args, **kw):
-    return subprocess.run(args, capture_output=True, text=True, **kw)
-
-
-def wait_thermal():
-    if not wait_for_temperature(MAX_START_TEMP_C):
-        log(f"WARN thermal gate timeout at {MAX_START_TEMP_C}C")
-
-
-def docker_run_detached(container, image, port, gguf, alias):
-    # Drop any stale container with the same name first (resume/restart safety).
-    sh("docker", "rm", "-f", container)
-    r = start_server(container, image, port, gguf, alias, MODEL_DIR, SERVING_FLAGS)
-    if r.returncode != 0:
-        log(f"ERROR docker run: {r.stderr.strip()}")
-        return False
-    return True
-
-
-def wait_ready(url, timeout=STARTUP_TIMEOUT):
-    start = time.time()
-    while True:
-        if sh("curl", "-fsS", "--max-time", "2", f"{url}/health").returncode == 0:
-            return True
-        if time.time() - start >= timeout:
-            return False
-        time.sleep(2)
-
-
-def run_cell(arm, model_name, url, container, conc, rep, out_dir, workload_path,
-             requests, warmup, osl, seed, suite="capacity", isl="raw",
-             ref_tokenizer=None):
-    """Run one AIPerf cell and return a results dict (row)."""
-    artifact = os.path.join(out_dir, "artifacts")
-    os.makedirs(artifact, exist_ok=True)
-    gpu_csv = os.path.join(out_dir, "gpu.csv")
-    aiperf_log = os.path.join(out_dir, "aiperf.log")
-
-    if not docker_run_detached(container, IMAGE, _port(url), _gguf(model_name), model_name):
-        return None
-    if not wait_ready(url):
-        log(f"ERROR {arm} did not become ready")
-        sh("docker", "rm", "-f", container)
-        return None
-
-    sh("curl", "-fsS", f"{url}/props", "-o", os.path.join(out_dir, "props.json"))
-
-    tele = Telemetry(gpu_csv)
-    tele.start()
-    cmd = [
-        AIPERF, "profile",
-        "--model", model_name,
-        "--url", url,
-        "--endpoint-type", "chat",
-        "--streaming",
-        "--connection-reuse-strategy", CONNECTION_REUSE,
-        "--use-legacy-max-tokens",
-        "--use-server-token-count",
-        "--request-timeout-seconds", str(REQUEST_TIMEOUT),
-        "--wait-for-model-timeout", "10",
-        "--wait-for-model-mode", "both",
-        "--concurrency", str(conc),
-        "--request-count", str(requests),
-        "--warmup-request-count", str(warmup),
-        "--random-seed", str(seed),
-        "--osl", str(osl),
-        "--extra-inputs", '{"temperature":0,"ignore_eos":true,"cache_prompt":false}',
-        "--artifact-dir", artifact,
-        "--profile-export-level", "records",
-        "--no-auto-plot",
-    ]
-    if isl == "raw":
-        cmd += [
-            "--tokenizer", "builtin",
-            "--input-file", workload_path,
-            "--custom-dataset-type", "single_turn",
-            "--dataset-sampling-strategy", "sequential",
-        ]
-    else:
-        # Numeric ISL: synthetic token-controlled inputs via a reference tokenizer.
-        cmd += [
-            "--tokenizer", ref_tokenizer or "Qwen/Qwen3-4B",
-            "--apply-chat-template", "--isl", str(isl),
-        ]
-    t0 = time.time()
-    out, err = "", ""
-    try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=CELL_TIMEOUT)
-        rc = r.returncode
-        out, err = r.stdout, r.stderr
-    except subprocess.TimeoutExpired:
-        rc = 124
-        err = "CELL TIMEOUT"
-    elapsed = time.time() - t0
-    tele.stop()
-
-    with open(aiperf_log, "w") as f:
-        f.write(out)
-        f.write("\n=== STDERR ===\n")
-        f.write(err)
-
-    oom = oom_check(container)
-    logr = sh("docker", "logs", container)
-    with open(os.path.join(out_dir, "server.log"), "w") as f:
-        f.write(logr.stdout)
-        f.write(logr.stderr)
-    sh("docker", "stop", container)
-    sh("docker", "rm", "-f", container)
-
-    row = results.cell_result(arm, suite, str(isl), conc, rep, rc, artifact,
-                              gpu_csv, max_error_rate=0.5)
-    row["_elapsed"] = f"{elapsed:.0f}"
-    row["_oom"] = "yes" if oom else "no"
-    row["error_types"] = json.dumps(dict(results.extract_error_types(artifact)),
-                                    sort_keys=True)
-    return row
-
-
-def _port(url):
-    return url.rsplit(":", 1)[1]
-
-
-def _gguf(model_name):
-    return model_name + ".gguf"
-
-
-def _arm_info(m):
-    return (m["arm"], f"http://127.0.0.1:{m['port']}",
-            "bench-" + m["arm"].replace("_", "-"),
-            m["gguf_filename"].removesuffix(".gguf"))
-
-
-def rotate(items, k):
-    k %= len(items)
-    return items[k:] + items[:k]
-
-
-def _num(s):
-    try:
-        return float(s)
-    except (TypeError, ValueError):
-        return None
-
-
-def _base_rates(cohort_dir):
-    """Return {arm: max request_tps} from the committed capacity aggregate."""
-    import csv
-    p = RESULT_ROOT / cohort_dir / "capacity" / "aggregate.tsv"
-    rates = {}
-    if not p.exists():
-        return rates
-    for r in csv.DictReader(open(p, encoding="utf-8"), delimiter="\t"):
-        tps = _num(r.get("request_tps_mean"))
-        if tps:
-            rates[r["arm"]] = max(rates.get(r["arm"], 0.0), tps)
-    return rates
-
-
-def _aiperf_base(artifact):
-    return [AIPERF, "profile", "--endpoint-type", "chat", "--streaming",
-            "--connection-reuse-strategy", CONNECTION_REUSE,
-            "--use-legacy-max-tokens", "--use-server-token-count",
-            "--request-timeout-seconds", str(REQUEST_TIMEOUT),
-            "--wait-for-model-timeout", "10", "--wait-for-model-mode", "both",
-            "--artifact-dir", artifact, "--profile-export-level", "records",
-            "--no-auto-plot"]
-
-
-def _finish_cell(cmd, arm, suite, isl, conc, rep, out_dir, artifact, gpu_csv,
-                 container, timeout):
-    tele = Telemetry(gpu_csv)
-    tele.start()
-    out, err = "", ""
-    t0 = time.time()
-    try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-        rc = r.returncode
-        out, err = r.stdout, r.stderr
-    except subprocess.TimeoutExpired:
-        rc = 124
-        err = "CELL TIMEOUT"
-    elapsed = time.time() - t0
-    tele.stop()
-    with open(os.path.join(out_dir, "aiperf.log"), "w") as f:
-        f.write(out)
-        f.write("\n=== STDERR ===\n")
-        f.write(err)
-    oom = oom_check(container)
-    logr = sh("docker", "logs", container)
-    with open(os.path.join(out_dir, "server.log"), "w") as f:
-        f.write(logr.stdout)
-        f.write(logr.stderr)
-    sh("docker", "stop", container)
-    sh("docker", "rm", "-f", container)
-    row = results.cell_result(arm, suite, str(isl), conc, rep, rc, artifact,
-                              gpu_csv, max_error_rate=0.5)
-    row["_elapsed"] = f"{elapsed:.0f}"
-    row["_oom"] = "yes" if oom else "no"
-    row["error_types"] = json.dumps(dict(results.extract_error_types(artifact)),
-                                    sort_keys=True)
-    return row
-
-
-def _serve(arm, model_name, url, container, out_dir):
-    artifact = os.path.join(out_dir, "artifacts")
-    os.makedirs(artifact, exist_ok=True)
-    gpu_csv = os.path.join(out_dir, "gpu.csv")
-    if not docker_run_detached(container, IMAGE, _port(url), _gguf(model_name),
-                               model_name):
-        return None
-    if not wait_ready(url):
-        log(f"ERROR {arm} did not become ready")
-        sh("docker", "rm", "-f", container)
-        return None
-    sh("curl", "-fsS", f"{url}/props", "-o", os.path.join(out_dir, "props.json"))
-    return artifact, gpu_csv
-
-
-def run_rate_cell(arm, model_name, url, container, conc, rep, out_dir,
-                  workload_path, rate, duration, osl, seed, suite, isl):
-    served = _serve(arm, model_name, url, container, out_dir)
-    if served is None:
-        return None
-    artifact, gpu_csv = served
-    cmd = (_aiperf_base(artifact)
-           + ["--model", model_name, "--url", url,
-              "--request-rate", f"{rate:.4f}", "--arrival-pattern", "poisson",
-              "--concurrency", str(conc),
-              "--benchmark-duration", str(duration), "--slice-duration", "5",
-              "--warmup-request-count", "5", "--random-seed", str(seed),
-              "--osl", str(osl),
-              "--extra-inputs", '{"temperature":0,"ignore_eos":true,"cache_prompt":false}',
-              "--tokenizer", "builtin", "--input-file", workload_path,
-              "--custom-dataset-type", "single_turn",
-              "--dataset-sampling-strategy", "sequential"])
-    return _finish_cell(cmd, arm, suite, isl, conc, rep, out_dir, artifact,
-                        gpu_csv, container, int(duration) + 120)
-
-
-def run_sessions_cell(arm, model_name, url, container, rep, out_dir, osl,
-                      seed, cache, isl="raw", turns=3):
-    served = _serve(arm, model_name, url, container, out_dir)
-    if served is None:
-        return None
-    artifact, gpu_csv = served
-    cache_v = "true" if cache else "false"
-    cmd = (_aiperf_base(artifact)
-           + ["--model", model_name, "--url", url,
-              "--concurrency", "1", "--request-count", "80",
-              "--warmup-request-count", "5", "--random-seed", str(seed),
-              "--osl", str(osl),
-              "--extra-inputs",
-              '{"temperature":0,"ignore_eos":true,"cache_prompt":' + cache_v + '}',
-              "--conversation-num", "20", "--conversation-turn-mean", str(turns),
-              "--conversation-turn-delay-mean", "0", "--tokenizer", "builtin"])
-    return _finish_cell(cmd, arm, "sessions", isl, 1, rep, out_dir, artifact,
-                        gpu_csv, container, CELL_TIMEOUT)
-
-
-def run_startup_cell(arm, model_name, url, container, rep, out_dir):
-    os.makedirs(out_dir, exist_ok=True)
-    t0 = time.time()
-    if not docker_run_detached(container, IMAGE, _port(url), _gguf(model_name),
-                               model_name):
-        return None
-    ready_at = None
-    while time.time() - t0 < STARTUP_TIMEOUT:
-        if sh("curl", "-fsS", "--max-time", "2", f"{url}/health").returncode == 0:
-            ready_at = time.time()
-            break
-        time.sleep(0.5)
-    if ready_at is None:
-        sh("docker", "rm", "-f", container)
-        return None
-    ttft_s = None
-    try:
-        out = subprocess.run(
-            ["curl", "-sN", "--max-time", "120", "-w", "%{time_starttransfer}",
-             "-o", os.devnull, "-H", "Content-Type: application/json",
-             "-d", json.dumps({"model": model_name,
-                               "messages": [{"role": "user", "content": "Say hello."}],
-                               "max_tokens": 16, "temperature": 0}),
-             f"{url}/v1/chat/completions"],
-            capture_output=True, text=True, timeout=130)
-        v = out.stdout.strip()
-        ttft_s = float(v) if v else None
-    except Exception:
-        ttft_s = None
-    sh("docker", "stop", container)
-    sh("docker", "rm", "-f", container)
-    ok = ttft_s is not None
-    row = {
-        "arm": arm, "suite": "startup", "isl": "raw", "concurrency": "1",
-        "repeat": str(rep), "status": "PASS" if ok else "FAIL",
-        "error_rate_pct": "", "attempted_requests": "1",
-        "successful_requests": "1" if ok else "0",
-        "failed_requests": "0" if ok else "1",
-        "success_rate_pct": "100.0000" if ok else "0.0000",
-        "input_tokens_avg": "", "output_tokens_avg": "",
-        "ttft_avg_ms": f"{ttft_s * 1000:.2f}" if ok else "",
-        "ttft_p50_ms": f"{ttft_s * 1000:.2f}" if ok else "",
-        "ttft_p95_ms": "", "ttft_p99_ms": "",
-        "itl_avg_ms": "", "itl_p50_ms": "", "itl_p95_ms": "", "itl_p99_ms": "",
-        "latency_avg_ms": "", "latency_p50_ms": "", "latency_p95_ms": "",
-        "latency_p99_ms": "", "request_tps": "", "output_tps": "",
-        "peak_vram_mib": "", "peak_power_w": "", "avg_gpu_util_pct": "",
-        "peak_temp_c": "", "gpu_energy_j": "", "gpu_j_per_request": "",
-        "gpu_j_per_output_token": "", "_elapsed": f"{time.time() - t0:.0f}",
-        "_oom": "no",
-        "ready_ms": f"{(ready_at - t0) * 1000:.1f}",
-        "first_token_ms": f"{ttft_s * 1000:.1f}" if ok else "",
-        "cold_start_ms": f"{(ready_at + ttft_s - t0) * 1000:.1f}" if ok else "",
-    }
-    return row
-
-
-def _write_startup_summary(rows, path):
-    import csv as _csv
-    with open(path, "w", newline="", encoding="utf-8") as f:
-        w = _csv.writer(f, delimiter="\t")
-        w.writerow(["arm", "repeat", "ready_ms", "first_token_ms",
-                    "cold_start_ms"])
+def _write_tsv(path, fieldnames, rows):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=fieldnames, delimiter="\t", extrasaction="ignore")
+        w.writeheader()
         for r in rows:
-            w.writerow([r["arm"], r["repeat"], r.get("ready_ms", ""),
-                        r.get("first_token_ms", ""), r.get("cold_start_ms", "")])
+            w.writerow(r)
+
+
+def _read_tsv(path):
+    if not path.exists():
+        return []
+    with path.open("r", newline="", encoding="utf-8") as f:
+        return list(csv.DictReader(f, delimiter="\t"))
+
+
+def _build_exact_token_batch(tokenizer, isl, batch_size):
+    import torch
+    base_ids = tokenizer.encode(SYNTHETIC_PASSAGE, add_special_tokens=False)
+    if not base_ids:
+        base_ids = [100, 101, 102, 103]
+    tiled = (base_ids * ((isl // len(base_ids)) + 3))[:isl]
+    row = list(tiled)
+    input_ids = torch.tensor([row for _ in range(batch_size)], dtype=torch.long, device="cuda")
+    attention_mask = torch.ones_like(input_ids, dtype=torch.long, device="cuda")
+    return input_ids, attention_mask
+
+
+def _load_model_and_tokenizer(model_cfg):
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+
+    hf_repo = model_cfg["hf_repo"]
+    load_mode = model_cfg["load_mode"]
+    compute_dtype = torch.bfloat16 if model_cfg.get("compute_dtype") == "bfloat16" else torch.float16
+
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats()
+    baseline_vram = telemetry.current_nvml_vram_mib()
+
+    t0 = time.perf_counter()
+    tokenizer = AutoTokenizer.from_pretrained(hf_repo, trust_remote_code=True)
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    tokenizer.padding_side = "left"
+
+    kwargs = {
+        "device_map": {"": 0},
+        "attn_implementation": "sdpa",
+        "dtype": compute_dtype,
+    }
+    if load_mode == "bnb_nf4":
+        kwargs["quantization_config"] = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_use_double_quant=True,
+            bnb_4bit_compute_dtype=compute_dtype,
+        )
+    elif load_mode == "prequant_bnb_nf4":
+        # Pre-quantized NF4 repo already carries quantization_config in config.json
+        pass
+    elif load_mode == "bf16":
+        pass
+    else:
+        raise ValueError(f"Unsupported load_mode: {load_mode}")
+
+    model = AutoModelForCausalLM.from_pretrained(hf_repo, **kwargs)
+    model.eval()
+    torch.cuda.synchronize()
+    load_time_s = time.perf_counter() - t0
+    resident_vram = telemetry.current_nvml_vram_mib()
+    torch_resident_mib = torch.cuda.memory_allocated(0) / (1024 * 1024)
+    revision = getattr(model.config, "_commit_hash", None) or "main"
+
+    return model, tokenizer, {
+        "load_time_s": round(load_time_s, 2),
+        "baseline_vram_mib": round(baseline_vram, 2),
+        "resident_vram_mib": round(max(resident_vram, torch_resident_mib), 2),
+        "weights_allocated_mib": round(torch_resident_mib, 2),
+        "hf_commit": str(revision),
+    }
+
+
+def _run_timed_generation(model, tokenizer, input_ids, attention_mask, osl, sample_interval=0.1):
+    import torch
+    from transformers import LogitsProcessor, LogitsProcessorList
+
+    class FirstTokenTimer(LogitsProcessor):
+        def __init__(self):
+            self.first_token_ts = None
+            self.steps = 0
+
+        def __call__(self, ids, scores):
+            if self.steps == 0:
+                torch.cuda.synchronize()
+                self.first_token_ts = time.perf_counter()
+            self.steps += 1
+            return scores
+
+    timer = FirstTokenTimer()
+    batch_size, isl = input_ids.shape
+    pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
+
+    torch.cuda.synchronize()
+    with telemetry.GpuTelemetrySampler(interval_sec=sample_interval) as sampler:
+        t_start = time.perf_counter()
+        with torch.inference_mode():
+            outputs = model.generate(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                min_new_tokens=osl,
+                max_new_tokens=osl,
+                do_sample=False,
+                temperature=None,
+                top_p=None,
+                top_k=None,
+                pad_token_id=pad_id,
+                use_cache=True,
+                logits_processor=LogitsProcessorList([timer]),
+            )
+        torch.cuda.synchronize()
+        t_end = time.perf_counter()
+
+    hw = sampler.summary()
+    gen_per_seq = int(outputs.shape[1] - isl)
+    total_output_tokens = batch_size * gen_per_seq
+    total_input_tokens = batch_size * isl
+
+    e2e_s = max(t_end - t_start, 1e-6)
+    first_ts = timer.first_token_ts if timer.first_token_ts is not None else t_start
+    prefill_s = max(first_ts - t_start, 1e-6)
+    decode_s = max(t_end - first_ts, 1e-6)
+    decode_steps = max(gen_per_seq - 1, 1)
+
+    ttft_ms = prefill_s * 1000.0
+    itl_ms = (decode_s * 1000.0) / decode_steps
+    prefill_tps = total_input_tokens / prefill_s
+    stream_decode_tps = decode_steps / decode_s
+    agg_decode_tps = (batch_size * decode_steps) / decode_s
+    agg_output_tps = total_output_tokens / e2e_s
+    energy_per_tok = hw["gpu_energy_j"] / total_output_tokens if total_output_tokens > 0 else 0.0
+
+    del outputs
+    return {
+        "isl": isl,
+        "osl": gen_per_seq,
+        "batch_size": batch_size,
+        "ttft_ms": round(ttft_ms, 2),
+        "itl_ms": round(itl_ms, 2),
+        "e2e_latency_ms": round(e2e_s * 1000.0, 2),
+        "prefill_tps": round(prefill_tps, 2),
+        "stream_decode_tps": round(stream_decode_tps, 2),
+        "aggregate_decode_tps": round(agg_decode_tps, 2),
+        "output_tps": round(agg_output_tps, 2),
+        "peak_vram_mib": hw["peak_vram_mib"],
+        "avg_power_w": hw["avg_power_w"],
+        "peak_power_w": hw["peak_power_w"],
+        "avg_gpu_util_pct": hw["avg_gpu_util_pct"],
+        "peak_temp_c": hw["peak_temp_c"],
+        "gpu_energy_j": hw["gpu_energy_j"],
+        "j_per_output_token": round(energy_per_tok, 4),
+    }
+
+
+def _extract_mlperf_summary_fields(mlperf_rows):
+    by_scen = {r["scenario"]: r for r in (mlperf_rows or [])}
+    return {
+        "mlperf_offline_tps": by_scen.get("Offline", {}).get("tokens_per_sec", 0.0),
+        "mlperf_server_tps": by_scen.get("Server", {}).get("tokens_per_sec", 0.0),
+        "mlperf_singlestream_tps": by_scen.get("SingleStream", {}).get("tokens_per_sec", 0.0),
+        "mlperf_singlestream_ttft_p90_ms": by_scen.get("SingleStream", {}).get("ttft_p90_ms", 0.0),
+        "mlperf_singlestream_tpot_p90_ms": by_scen.get("SingleStream", {}).get("tpot_p90_ms", 0.0),
+    }
+
+
+def run_single_arm(arm, out_dir=OUT_DIR, mlperf_only=False):
+    import torch
+    from transformers import LogitsProcessor, LogitsProcessorList
+
+    mcfg = config.model_by_arm(arm)
+    bcfg = config.load_benchmark_config()
+    task_list = config.load_tasks()
+    sample_interval = float(bcfg.get("telemetry", {}).get("sample_interval_sec", 0.1))
+    arm_dir = Path(out_dir) / "arms"
+    arm_dir.mkdir(parents=True, exist_ok=True)
+    ckpt_path = arm_dir / f"{arm}.json"
+
+    print(f"\n{'=' * 72}\n[A100 RUNNER] Loading {mcfg['display_name']} ({mcfg['hf_repo']}) | mode={mcfg['load_mode']}\n{'=' * 72}", flush=True)
+    model, tokenizer, load_meta = _load_model_and_tokenizer(mcfg)
+    print(f"[LOADED] {arm}: load_time={load_meta['load_time_s']}s | resident_vram={load_meta['resident_vram_mib']} MiB", flush=True)
+
+    # Warmup pass
+    w_ids, w_mask = _build_exact_token_batch(tokenizer, 64, 1)
+    _ = _run_timed_generation(model, tokenizer, w_ids, w_mask, bcfg["batch_capacity"]["warmup_tokens"], sample_interval)
+    del w_ids, w_mask
+    torch.cuda.empty_cache()
+
+    if mlperf_only and ckpt_path.exists():
+        existing = json.loads(ckpt_path.read_text(encoding="utf-8"))
+        mlperf_rows = mlperf.run_mlperf_suite(model, tokenizer, arm, bcfg.get("mlperf", {}), sample_interval)
+        existing["mlperf_rows"] = mlperf_rows
+        existing["summary"].update(_extract_mlperf_summary_fields(mlperf_rows))
+        ckpt_path.write_text(json.dumps(existing, indent=2), encoding="utf-8")
+        print(f"[MLPERF BACKFILLED {arm}] scenarios={len(mlperf_rows)}", flush=True)
+        del model, tokenizer
+        gc.collect()
+        torch.cuda.empty_cache()
+        return
+
+    # 1. Suite: batch_capacity
+    cap_cfg = bcfg["batch_capacity"]
+    batch_rows = []
+    for bs in cap_cfg["batch_sizes"]:
+        for rep in range(1, cap_cfg["repeats"] + 1):
+            ids, mask = _build_exact_token_batch(tokenizer, cap_cfg["isl"], bs)
+            metrics = _run_timed_generation(model, tokenizer, ids, mask, cap_cfg["osl"], sample_interval)
+            del ids, mask
+            row = {
+                "arm": arm,
+                "suite": "batch_capacity",
+                "batch_size": bs,
+                "repeat": rep,
+                "status": "PASS",
+                **metrics,
+            }
+            batch_rows.append(row)
+            print(
+                f"  [batch_capacity] bs={bs} rep={rep}: output_tps={metrics['output_tps']} tok/s | "
+                f"stream_decode={metrics['stream_decode_tps']} tok/s | ttft={metrics['ttft_ms']} ms | "
+                f"vram={metrics['peak_vram_mib']} MiB | power={metrics['avg_power_w']} W",
+                flush=True,
+            )
+
+    # 2. Suite: shape
+    shape_cfg = bcfg["shape_profiles"]
+    shape_rows = []
+    for prof_name in shape_cfg["order"]:
+        prof = shape_cfg["profiles"][prof_name]
+        for rep in range(1, shape_cfg["repeats"] + 1):
+            ids, mask = _build_exact_token_batch(tokenizer, prof["isl"], 1)
+            metrics = _run_timed_generation(model, tokenizer, ids, mask, prof["osl"], sample_interval)
+            del ids, mask
+            row = {
+                "arm": arm,
+                "suite": f"shape_{prof_name}",
+                "profile": prof_name,
+                "repeat": rep,
+                "status": "PASS",
+                **metrics,
+            }
+            shape_rows.append(row)
+            print(
+                f"  [shape:{prof_name}] ({prof['isl']}->{prof['osl']}) rep={rep}: "
+                f"ttft={metrics['ttft_ms']} ms (prefill {metrics['prefill_tps']} tok/s) | "
+                f"decode={metrics['stream_decode_tps']} tok/s | vram={metrics['peak_vram_mib']} MiB",
+                flush=True,
+            )
+
+    # 3. Suite: tasks (16 verifiable multi-domain capability tasks)
+    tcfg = bcfg["task_evaluation"]
+    max_new = tcfg["max_new_tokens_reasoning"] if mcfg.get("is_reasoning_model") else tcfg["max_new_tokens_standard"]
+    chat_kwargs = dict(mcfg.get("chat_template_kwargs") or {})
+    pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
+
+    task_rows = []
+    for t in task_list:
+        messages = [{"role": "user", "content": t["prompt"]}]
+        try:
+            prompt_str = tokenizer.apply_chat_template(
+                messages, tokenize=False, add_generation_prompt=True, **chat_kwargs
+            )
+        except TypeError:
+            prompt_str = tokenizer.apply_chat_template(
+                messages, tokenize=False, add_generation_prompt=True
+            )
+        enc = tokenizer(prompt_str, return_tensors="pt").to("cuda")
+        in_len = int(enc["input_ids"].shape[1])
+
+        class TaskFirstTokenTimer(LogitsProcessor):
+            def __init__(self):
+                self.first_ts = None
+                self.steps = 0
+
+            def __call__(self, ids, scores):
+                if self.steps == 0:
+                    torch.cuda.synchronize()
+                    self.first_ts = time.perf_counter()
+                self.steps += 1
+                return scores
+
+        ttimer = TaskFirstTokenTimer()
+        torch.cuda.synchronize()
+        with telemetry.GpuTelemetrySampler(interval_sec=sample_interval) as sampler:
+            t0 = time.perf_counter()
+            with torch.inference_mode():
+                out = model.generate(
+                    **enc,
+                    max_new_tokens=max_new,
+                    do_sample=False,
+                    temperature=None,
+                    top_p=None,
+                    top_k=None,
+                    pad_token_id=pad_id,
+                    use_cache=True,
+                    logits_processor=LogitsProcessorList([ttimer]),
+                )
+            torch.cuda.synchronize()
+            t1 = time.perf_counter()
+
+        hw = sampler.summary()
+        gen_ids = out[0][in_len:]
+        gen_toks = int(gen_ids.shape[0])
+        reply_text = tokenizer.decode(gen_ids, skip_special_tokens=True)
+        verdict = tasks.evaluate_task_output(t, reply_text, timeout_sec=tcfg["code_timeout_sec"])
+
+        elapsed_s = max(t1 - t0, 1e-6)
+        ttft_ms = ((ttimer.first_ts - t0) * 1000.0) if ttimer.first_ts else 0.0
+        tok_s = gen_toks / elapsed_s
+
+        trow = {
+            "arm": arm,
+            "task_id": t["id"],
+            "category": t["category"],
+            "title": t["title"],
+            "input_tokens": in_len,
+            "output_tokens": gen_toks,
+            "ttft_ms": round(ttft_ms, 2),
+            "latency_s": round(elapsed_s, 3),
+            "output_tps": round(tok_s, 2),
+            "peak_vram_mib": hw["peak_vram_mib"],
+            "strict_pass": int(verdict["strict_pass"]),
+            "recovered_pass": int(verdict["recovered_pass"]),
+            "emitted_thinking": int(verdict["emitted_thinking"]),
+            "note": verdict["note"],
+        }
+        task_rows.append(trow)
+        print(
+            f"  [task:{t['id']}] ({t['category']}) strict={verdict['strict_pass']} "
+            f"recovered={verdict['recovered_pass']} | toks={gen_toks} ({tok_s:.1f} tok/s) | note={verdict['note']}",
+            flush=True,
+        )
+        del enc, out
+
+    # 4. Suite: Official MLPerf Inference LoadGen (Offline, SingleStream, Server)
+    mlperf_rows = mlperf.run_mlperf_suite(model, tokenizer, arm, bcfg.get("mlperf", {}), sample_interval)
+
+    strict_hits = sum(r["strict_pass"] for r in task_rows)
+    rec_hits = sum(r["recovered_pass"] for r in task_rows)
+    bs1_rows = [r for r in batch_rows if r["batch_size"] == 1]
+    bs8_rows = [r for r in batch_rows if r["batch_size"] == 8]
+
+    arm_summary = {
+        "arm": arm,
+        "id": mcfg["id"],
+        "display_name": mcfg["display_name"],
+        "cohort": mcfg["cohort"],
+        "hf_repo": mcfg["hf_repo"],
+        "upstream_repo": mcfg["upstream_repo"],
+        "hf_commit": load_meta["hf_commit"],
+        "params_b": round(mcfg["actual_parameter_count"] / 1e9, 2),
+        "quantization": mcfg["quantization"],
+        "compute_dtype": mcfg["compute_dtype"],
+        "load_time_s": load_meta["load_time_s"],
+        "resident_vram_mib": load_meta["resident_vram_mib"],
+        "weights_allocated_mib": load_meta["weights_allocated_mib"],
+        "bs1_peak_vram_mib": round(max(r["peak_vram_mib"] for r in bs1_rows), 2),
+        "bs8_peak_vram_mib": round(max(r["peak_vram_mib"] for r in bs8_rows), 2),
+        "bs1_ttft_ms": round(sum(r["ttft_ms"] for r in bs1_rows) / len(bs1_rows), 2),
+        "bs1_decode_tps": round(sum(r["stream_decode_tps"] for r in bs1_rows) / len(bs1_rows), 2),
+        "bs1_output_tps": round(sum(r["output_tps"] for r in bs1_rows) / len(bs1_rows), 2),
+        "bs8_output_tps": round(sum(r["output_tps"] for r in bs8_rows) / len(bs8_rows), 2),
+        "batch_scaling_factor": round(
+            (sum(r["output_tps"] for r in bs8_rows) / len(bs8_rows))
+            / max(sum(r["output_tps"] for r in bs1_rows) / len(bs1_rows), 1e-6),
+            2,
+        ),
+        **_extract_mlperf_summary_fields(mlperf_rows),
+        "tasks_total": len(task_rows),
+        "tasks_strict_pass": strict_hits,
+        "tasks_recovered_pass": rec_hits,
+        "tasks_strict_pct": round(100.0 * strict_hits / len(task_rows), 1),
+        "tasks_recovered_pct": round(100.0 * rec_hits / len(task_rows), 1),
+        "completed_at": _utc_now(),
+    }
+
+    arm_payload = {
+        "summary": arm_summary,
+        "batch_rows": batch_rows,
+        "shape_rows": shape_rows,
+        "task_rows": task_rows,
+        "mlperf_rows": mlperf_rows,
+    }
+    ckpt_path.write_text(json.dumps(arm_payload, indent=2), encoding="utf-8")
+    print(
+        f"[COMPLETED {arm}] strict={strict_hits}/{len(task_rows)} | recovered={rec_hits}/{len(task_rows)} | "
+        f"bs1={arm_summary['bs1_output_tps']} tok/s -> bs8={arm_summary['bs8_output_tps']} tok/s",
+        flush=True,
+    )
+
+    del model, tokenizer
+    gc.collect()
+    torch.cuda.empty_cache()
+
+
+def aggregate_all_arms(out_dir=OUT_DIR):
+    """Compile per-arm checkpoints into canonical TSVs and manifest.json."""
+    import transformers
+    import bitsandbytes as bnb
+
+    out_dir = Path(out_dir)
+    arm_dir = out_dir / "arms"
+    enabled_models = config.models(enabled_only=True)
+
+    summaries = []
+    all_batch = []
+    all_shape = []
+    all_tasks = []
+    all_mlperf = []
+
+    for m in enabled_models:
+        p = arm_dir / f"{m['arm']}.json"
+        if not p.exists():
+            continue
+        payload = json.loads(p.read_text(encoding="utf-8"))
+        m_rows = payload.get("mlperf_rows", [])
+        summ = dict(payload["summary"])
+        for k, v in _extract_mlperf_summary_fields(m_rows).items():
+            summ.setdefault(k, v)
+        summaries.append(summ)
+        all_batch.extend(payload["batch_rows"])
+        all_shape.extend(payload["shape_rows"])
+        all_tasks.extend(payload["task_rows"])
+        all_mlperf.extend(m_rows)
+
+    if not summaries:
+        print("No completed arm payloads found to aggregate.")
+        return
+
+    # Aggregate batch_capacity by (arm, batch_size)
+    batch_agg = []
+    seen_bs = []
+    for r in all_batch:
+        key = (r["arm"], int(r["batch_size"]))
+        if key not in seen_bs:
+            seen_bs.append(key)
+    for arm, bs in seen_bs:
+        grp = [r for r in all_batch if r["arm"] == arm and int(r["batch_size"]) == bs]
+        ttft_m, _, ttft_sd = stats.mean_median_stddev([r["ttft_ms"] for r in grp])
+        itl_m, _, itl_sd = stats.mean_median_stddev([r["itl_ms"] for r in grp])
+        e2e_m, _, e2e_sd = stats.mean_median_stddev([r["e2e_latency_ms"] for r in grp])
+        pref_m, _, _ = stats.mean_median_stddev([r["prefill_tps"] for r in grp])
+        sdec_m, _, sdec_sd = stats.mean_median_stddev([r["stream_decode_tps"] for r in grp])
+        adec_m, _, _ = stats.mean_median_stddev([r["aggregate_decode_tps"] for r in grp])
+        out_m, _, out_sd = stats.mean_median_stddev([r["output_tps"] for r in grp])
+        batch_agg.append({
+            "arm": arm,
+            "suite": "batch_capacity",
+            "batch_size": bs,
+            "isl": grp[0]["isl"],
+            "osl": grp[0]["osl"],
+            "repeats": len(grp),
+            "status": "PASS",
+            "ttft_ms_mean": round(ttft_m, 2),
+            "ttft_ms_sd": round(ttft_sd, 2),
+            "itl_ms_mean": round(itl_m, 2),
+            "itl_ms_sd": round(itl_sd, 2),
+            "e2e_latency_ms_mean": round(e2e_m, 2),
+            "e2e_latency_ms_sd": round(e2e_sd, 2),
+            "prefill_tps_mean": round(pref_m, 2),
+            "stream_decode_tps_mean": round(sdec_m, 2),
+            "stream_decode_tps_sd": round(sdec_sd, 2),
+            "aggregate_decode_tps_mean": round(adec_m, 2),
+            "output_tps_mean": round(out_m, 2),
+            "output_tps_sd": round(out_sd, 2),
+            "peak_vram_mib": round(max(r["peak_vram_mib"] for r in grp), 2),
+            "avg_power_w": round(sum(r["avg_power_w"] for r in grp) / len(grp), 2),
+            "peak_power_w": round(max(r["peak_power_w"] for r in grp), 2),
+            "avg_gpu_util_pct": round(sum(r["avg_gpu_util_pct"] for r in grp) / len(grp), 2),
+            "peak_temp_c": round(max(r["peak_temp_c"] for r in grp), 1),
+            "j_per_output_token": round(sum(r["j_per_output_token"] for r in grp) / len(grp), 4),
+        })
+
+    # Aggregate shape by (arm, profile)
+    shape_agg = []
+    seen_sh = []
+    for r in all_shape:
+        key = (r["arm"], r["profile"])
+        if key not in seen_sh:
+            seen_sh.append(key)
+    for arm, prof in seen_sh:
+        grp = [r for r in all_shape if r["arm"] == arm and r["profile"] == prof]
+        ttft_m, _, ttft_sd = stats.mean_median_stddev([r["ttft_ms"] for r in grp])
+        itl_m, _, _ = stats.mean_median_stddev([r["itl_ms"] for r in grp])
+        e2e_m, _, _ = stats.mean_median_stddev([r["e2e_latency_ms"] for r in grp])
+        pref_m, _, _ = stats.mean_median_stddev([r["prefill_tps"] for r in grp])
+        sdec_m, _, _ = stats.mean_median_stddev([r["stream_decode_tps"] for r in grp])
+        out_m, _, _ = stats.mean_median_stddev([r["output_tps"] for r in grp])
+        shape_agg.append({
+            "arm": arm,
+            "suite": f"shape_{prof}",
+            "profile": prof,
+            "isl": grp[0]["isl"],
+            "osl": grp[0]["osl"],
+            "repeats": len(grp),
+            "status": "PASS",
+            "ttft_ms_mean": round(ttft_m, 2),
+            "ttft_ms_sd": round(ttft_sd, 2),
+            "itl_ms_mean": round(itl_m, 2),
+            "e2e_latency_ms_mean": round(e2e_m, 2),
+            "prefill_tps_mean": round(pref_m, 2),
+            "stream_decode_tps_mean": round(sdec_m, 2),
+            "output_tps_mean": round(out_m, 2),
+            "peak_vram_mib": round(max(r["peak_vram_mib"] for r in grp), 2),
+            "avg_power_w": round(sum(r["avg_power_w"] for r in grp) / len(grp), 2),
+            "j_per_output_token": round(sum(r["j_per_output_token"] for r in grp) / len(grp), 4),
+        })
+
+    # Aggregate tasks by (arm, category) + overall
+    task_cat_rows = []
+    categories = ["json_extraction", "code_generation", "math_reasoning", "instruction_following"]
+    for s in summaries:
+        arm = s["arm"]
+        arm_t = [r for r in all_tasks if r["arm"] == arm]
+        for cat in categories + ["OVERALL"]:
+            sub = arm_t if cat == "OVERALL" else [r for r in arm_t if r["category"] == cat]
+            if not sub:
+                continue
+            n = len(sub)
+            st_ok = sum(int(r["strict_pass"]) for r in sub)
+            rc_ok = sum(int(r["recovered_pass"]) for r in sub)
+            lo, hi = stats.wilson_interval(rc_ok, n)
+            task_cat_rows.append({
+                "arm": arm,
+                "category": cat,
+                "total": n,
+                "strict_pass": st_ok,
+                "recovered_pass": rc_ok,
+                "strict_pct": round(100.0 * st_ok / n, 1),
+                "recovered_pct": round(100.0 * rc_ok / n, 1),
+                "wilson_lo_pct": round(100.0 * lo, 1),
+                "wilson_hi_pct": round(100.0 * hi, 1),
+                "mean_output_tps": round(sum(float(r["output_tps"]) for r in sub) / n, 2),
+                "mean_latency_s": round(sum(float(r["latency_s"]) for r in sub) / n, 3),
+            })
+
+    summary_keys = [
+        "arm", "id", "display_name", "cohort", "hf_repo", "upstream_repo", "hf_commit",
+        "params_b", "quantization", "compute_dtype", "load_time_s", "resident_vram_mib",
+        "weights_allocated_mib", "bs1_peak_vram_mib", "bs8_peak_vram_mib", "bs1_ttft_ms",
+        "bs1_decode_tps", "bs1_output_tps", "bs8_output_tps", "batch_scaling_factor",
+        "mlperf_offline_tps", "mlperf_server_tps", "mlperf_singlestream_tps",
+        "mlperf_singlestream_ttft_p90_ms", "mlperf_singlestream_tpot_p90_ms",
+        "tasks_total", "tasks_strict_pass", "tasks_recovered_pass",
+        "tasks_strict_pct", "tasks_recovered_pct", "completed_at",
+    ]
+    _write_tsv(out_dir / "models_summary.tsv", summary_keys, summaries)
+    _write_tsv(out_dir / "batch_capacity_repeats.tsv", list(all_batch[0].keys()), all_batch)
+    _write_tsv(out_dir / "batch_capacity_aggregate.tsv", list(batch_agg[0].keys()), batch_agg)
+    _write_tsv(out_dir / "shape_repeats.tsv", list(all_shape[0].keys()), all_shape)
+    _write_tsv(out_dir / "shape_aggregate.tsv", list(shape_agg[0].keys()), shape_agg)
+    _write_tsv(out_dir / "tasks_summary.tsv", list(task_cat_rows[0].keys()), task_cat_rows)
+    _write_tsv(out_dir / "tasks_details.tsv", list(all_tasks[0].keys()), all_tasks)
+    if all_mlperf:
+        _write_tsv(out_dir / "mlperf_scenarios.tsv", list(all_mlperf[0].keys()), all_mlperf)
+
+    hw_info = telemetry.gpu_static_info()
+    manifest = {
+        "schema_version": 2,
+        "generated_at": _utc_now(),
+        "hardware": hw_info,
+        "software": {
+            "python": sys.version.split()[0],
+            "torch": hw_info["torch_version"],
+            "cuda": hw_info["cuda_version"],
+            "transformers": transformers.__version__,
+            "bitsandbytes": bnb.__version__,
+            "mlcommons_loadgen": "6.0.17",
+            "attention_backend": "PyTorch Flash SDPA",
+        },
+        "arms_completed": [s["arm"] for s in summaries],
+        "counts": {
+            "models": len(summaries),
+            "batch_repeats": len(all_batch),
+            "shape_repeats": len(all_shape),
+            "task_evaluations": len(all_tasks),
+            "mlperf_scenario_runs": len(all_mlperf),
+        },
+    }
+    (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    print(f"[AGGREGATED] {len(summaries)} model arms -> {out_dir}", flush=True)
+
+
+def _maybe_prune_hf_cache(completed_repos, upcoming_repos, min_free_gib=35.0):
+    """Ensure NVMe scratch retains comfortable headroom before large 70B/72B downloads."""
+    hf_cache = Path("/root/.cache/huggingface/hub")
+    target = hf_cache.resolve() if hf_cache.exists() else Path("/mnt/local-scratch/hf_cache/hub")
+    if not target.exists():
+        return
+    free_gib = shutil.disk_usage(target).free / (1024 ** 3)
+    if free_gib >= min_free_gib:
+        return
+    print(f"[DISK GUARD] Free scratch space is {free_gib:.1f} GiB (< {min_free_gib} GiB); pruning completed model caches...", flush=True)
+    for repo in completed_repos:
+        if repo in upcoming_repos:
+            continue
+        folder = target / ("models--" + repo.replace("/", "--"))
+        if folder.exists():
+            shutil.rmtree(folder, ignore_errors=True)
+            print(f"  Pruned HF cache for finished repo: {repo}", flush=True)
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--suite", default="capacity",
-                    choices=["capacity", "capacity_short", "reliability", "shape", "startup",
-                             "soak", "open-loop", "sessions"])
-    ap.add_argument("--cohort", default="mainstream_8_9b")
-    ap.add_argument("--dry-run", action="store_true")
+    ap = argparse.ArgumentParser(description="Run NVIDIA A100 80GB >=32B LLM benchmarks.")
+    ap.add_argument("--single-arm", help="Run a single model arm directly in this process.")
+    ap.add_argument("--arms", nargs="*", help="Subset of model arms to orchestrate.")
+    ap.add_argument("--mlperf-only", action="store_true", help="Backfill only MLPerf LoadGen scenarios into existing checkpoints.")
+    ap.add_argument("--skip-completed", action="store_true", help="Skip arms that already have a checkpoint JSON.")
+    ap.add_argument("--aggregate-only", action="store_true", help="Only aggregate existing arm checkpoints.")
+    ap.add_argument("--out-dir", default=str(OUT_DIR), help="Output results directory.")
     args = ap.parse_args()
 
-    bench = config.load_benchmark()
-    cohort = config.cohorts().get(args.cohort)
-    if cohort is None:
-        log(f"unknown cohort {args.cohort}")
-        return 1
-    quant = cohort.get("quantization")
+    out_dir = Path(args.out_dir)
+    if args.aggregate_only:
+        aggregate_all_arms(out_dir)
+        return
 
-    arms = config.models_for_cohort(args.cohort)
-    if not arms:
-        log(f"no enabled models in cohort {args.cohort}")
-        return 1
+    if args.single_arm:
+        run_single_arm(args.single_arm, out_dir, mlperf_only=args.mlperf_only)
+        aggregate_all_arms(out_dir)
+        return
 
-    # Engine image is registry-driven: upstream llama.cpp for the 8-9B cohort,
-    # the pinned XHToken fork for the Spark reference.
-    global IMAGE
-    engine = config.cohort_engine(args.cohort)
-    img = config.engine_image(engine) if engine else None
-    if img:
-        IMAGE = img
-    log(f"cohort={args.cohort} engine={engine} image={IMAGE}")
+    # Order arms so shared HF repos (Qwen/Qwen2.5-32B-Instruct for NF4 & BF16) execute consecutively
+    all_enabled = config.models(enabled_only=True)
+    if args.arms:
+        wanted = set(args.arms)
+        selected = [m for m in all_enabled if m["arm"] in wanted]
+    else:
+        preferred_order = [
+            "qwen25_32b",
+            "qwen25_32b_bf16",
+            "qwen3_32b",
+            "qwen25_coder_32b",
+            "deepseek_r1_32b",
+            "llama33_70b",
+            "qwen25_72b",
+        ]
+        by_arm = {m["arm"]: m for m in all_enabled}
+        selected = [by_arm[a] for a in preferred_order if a in by_arm]
+        for m in all_enabled:
+            if m["arm"] not in {x["arm"] for x in selected}:
+                selected.append(m)
 
-    seed = bench["sampling"]["seed"]
-    osl_default = bench["output_length"]["default"]
+    completed_repos = []
+    for idx, m in enumerate(selected):
+        arm = m["arm"]
+        ckpt = out_dir / "arms" / f"{arm}.json"
+        if args.skip_completed and ckpt.exists() and not args.mlperf_only:
+            print(f"[SKIP] {arm} already completed at {ckpt}", flush=True)
+            completed_repos.append(m["hf_repo"])
+            continue
 
-    cohort_dir = args.cohort.replace("_", "-")
-    suite_root = RESULT_ROOT / cohort_dir / args.suite
-    workload_path = str(suite_root / "model_workload.jsonl")
-    if not args.dry_run:
-        suite_root.mkdir(parents=True, exist_ok=True)
-        workload_sha = workload.write_workload_jsonl(workload_path)
+        upcoming_repos = {x["hf_repo"] for x in selected[idx:]}
+        _maybe_prune_hf_cache(completed_repos, upcoming_repos)
 
-    rows_jsonl = suite_root / "rows.jsonl"
-    completed = set()
-    all_rows = []
-    if rows_jsonl.exists():
-        for line in open(rows_jsonl, encoding="utf-8"):
-            try:
-                r = json.loads(line)
-                all_rows.append(r)
-                completed.add((r["suite"], r["arm"], r["isl"],
-                               r["concurrency"], r["repeat"]))
-            except Exception:
-                continue
+        cmd = [sys.executable, "-m", "bench.runner", "--single-arm", arm, "--out-dir", str(out_dir)]
+        if args.mlperf_only:
+            cmd.append("--mlperf-only")
+        print(f"\n>>> Launching isolated A100 benchmark subprocess ({idx + 1}/{len(selected)}): {' '.join(cmd)}", flush=True)
+        proc = subprocess.run(cmd, cwd=str(ROOT))
+        if proc.returncode != 0:
+            raise RuntimeError(f"Benchmark subprocess failed for arm '{arm}' with exit code {proc.returncode}")
+        completed_repos.append(m["hf_repo"])
 
-    def append(row):
-        if row is None:
-            return
-        all_rows.append(row)
-        with open(rows_jsonl, "a", encoding="utf-8") as f:
-            f.write(json.dumps(row) + "\n")
-
-    # --- rate/timing/multi-turn suites ---
-    if args.suite in ("startup", "soak", "open-loop", "sessions"):
-        rates = _base_rates(cohort_dir)
-        if args.suite == "startup":
-            reps = bench["repeats"]["startup"]
-            for m in arms:
-                arm, url, container, model_name = _arm_info(m)
-                for rep in range(reps):
-                    key = ("startup", arm, "raw", "1", str(rep + 1))
-                    if key in completed:
-                        continue
-                    log(f"cell suite=startup arm={arm} rep={rep + 1}/{reps}")
-                    if args.dry_run:
-                        continue
-                    out_dir = suite_root / arm / f"rep_{rep + 1}"
-                    out_dir.mkdir(parents=True, exist_ok=True)
-                    row = run_startup_cell(arm, model_name, url, container,
-                                           rep + 1, str(out_dir))
-                    if row is None:
-                        log(f"FAIL startup {arm}")
-                        continue
-                    append(row)
-                    log(f"  -> {row['status']} cold_start={row['cold_start_ms']}ms")
-                    time.sleep(COOLDOWN)
-        elif args.suite == "soak":
-            duration = bench["soak"]["duration_seconds"]
-            frac = bench["soak"]["load_fraction"]
-            for m in arms:
-                arm, url, container, model_name = _arm_info(m)
-                rate = rates.get(arm, 0.5) * frac
-                key = ("soak", arm, "raw", str(RATE_CONC), "1")
-                if key in completed:
-                    continue
-                log(f"cell suite=soak arm={arm} rate={rate:.3f} dur={duration}s")
-                if args.dry_run:
-                    continue
-                out_dir = suite_root / arm / "rep_1"
-                out_dir.mkdir(parents=True, exist_ok=True)
-                row = run_rate_cell(arm, model_name, url, container, RATE_CONC, 1,
-                                    str(out_dir), workload_path, rate, duration,
-                                    osl_default, seed, "soak", "raw")
-                if row is None:
-                    log(f"FAIL serve {arm}")
-                    continue
-                append(row)
-                log(f"  -> {row['status']} temp={row['peak_temp_c']}C "
-                    f"power={row['peak_power_w']}W")
-                time.sleep(COOLDOWN)
-        elif args.suite == "open-loop":
-            fracs = bench["open_loop"]["load_fractions"]
-            duration = 120
-            for m in arms:
-                arm, url, container, model_name = _arm_info(m)
-                R = rates.get(arm, 0.5)
-                for frac in fracs:
-                    isl = f"{frac:.2f}"
-                    key = ("openloop", arm, isl, str(RATE_CONC), "1")
-                    if key in completed:
-                        continue
-                    rate = R * frac
-                    log(f"cell suite=openloop arm={arm} frac={frac} "
-                        f"rate={rate:.3f}")
-                    if args.dry_run:
-                        continue
-                    out_dir = suite_root / arm / f"frac_{frac:.2f}"
-                    out_dir.mkdir(parents=True, exist_ok=True)
-                    row = run_rate_cell(arm, model_name, url, container, RATE_CONC, 1,
-                                        str(out_dir), workload_path, rate,
-                                        duration, osl_default, seed,
-                                        "openloop", isl)
-                    if row is None:
-                        log(f"FAIL serve {arm}")
-                        continue
-                    append(row)
-                    log(f"  -> {row['status']} err={row['error_rate_pct']}% "
-                        f"tps={row['request_tps']}")
-                    time.sleep(COOLDOWN)
-        else:  # sessions
-            osl_sessions = bench["output_length"].get("sessions", 64)
-            turns = bench["sessions"].get("turns", 3)
-            for m in arms:
-                arm, url, container, model_name = _arm_info(m)
-                for cache in (False, True):
-                    isl = "cache" if cache else "nocache"
-                    key = ("sessions", arm, isl, "1", "1")
-                    if key in completed:
-                        continue
-                    log(f"cell suite=sessions arm={arm} cache_prompt={cache}")
-                    if args.dry_run:
-                        continue
-                    out_dir = suite_root / arm / isl
-                    out_dir.mkdir(parents=True, exist_ok=True)
-                    row = run_sessions_cell(arm, model_name, url, container, 1,
-                                            str(out_dir), osl_sessions, seed,
-                                            cache, isl=isl, turns=turns)
-                    if row is None:
-                        log(f"FAIL serve {arm}")
-                        continue
-                    append(row)
-                    log(f"  -> {row['status']} ttft_p50={row['ttft_p50_ms']}ms")
-                    time.sleep(COOLDOWN)
-
-        if args.dry_run:
-            log("dry run: nothing executed")
-            return 0
-        results.write_repeats_tsv(all_rows, str(suite_root / "repeats.tsv"))
-        results.write_aggregate_tsv(results.aggregate(all_rows),
-                                    str(suite_root / "aggregate.tsv"))
-        if args.suite == "startup":
-            _write_startup_summary(all_rows, str(suite_root / "startup.tsv"))
-        _write_manifest(suite_root, bench, arms, quant, workload_sha,
-                        args.suite, seed, engine, args.cohort)
-        log(f"wrote repeats.tsv + aggregate.tsv ({len(all_rows)} rows)")
-        return 0
-
-    # --- capacity / reliability / shape (plan-based) ---
-    if args.suite in ("capacity", "capacity_short"):
-        suite = args.suite
-        plan = [(suite, "raw", bench["output_length"].get(suite, osl_default),
-                 bench["concurrency"][suite], bench["requests"][suite],
-                 bench["repeats"][suite], bench["warmup"][suite])]
-    elif args.suite == "reliability":
-        plan = [("reliability", "raw", osl_default,
-                 bench["concurrency"]["reliability"],
-                 bench["requests"]["reliability"],
-                 bench["repeats"]["reliability"], bench["warmup"]["reliability"])]
-    else:  # shape
-        plan = []
-        for name in bench["shape_profiles"]["order"]:
-            p = bench["shape_profiles"]["profiles"][name]
-            plan.append((f"shape_{name}", p["isl"], p["osl"],
-                         bench["concurrency"]["shape"], bench["requests"]["shape"],
-                         bench["repeats"]["shape"], bench["warmup"]["shape"]))
-
-    for suite, isl, osl, concs, requests, repeats, warmup in plan:
-        for rep in range(repeats):
-            for m in rotate(arms, rep):
-                arm, url, container, model_name = _arm_info(m)
-                for conc in concs:
-                    key = (suite, arm, str(isl), str(conc), str(rep + 1))
-                    if key in completed:
-                        log(f"skip (done) suite={suite} arm={arm} c={conc} "
-                            f"rep={rep + 1}/{repeats}")
-                        continue
-                    log(f"cell suite={suite} arm={arm} isl={isl} c={conc} "
-                        f"rep={rep + 1}/{repeats}")
-                    if args.dry_run:
-                        continue
-                    wait_thermal()
-                    out_dir = (suite_root / arm / f"isl_{isl}" /
-                               f"c_{conc}" / f"rep_{rep + 1}")
-                    out_dir.mkdir(parents=True, exist_ok=True)
-                    row = run_cell(arm, model_name, url, container, conc,
-                                   rep + 1, str(out_dir), workload_path,
-                                   requests, warmup, osl, seed,
-                                   suite=suite, isl=isl,
-                                   ref_tokenizer=m["upstream_repo"])
-                    if row is None:
-                        log(f"FAIL startup {arm} c={conc}")
-                        continue
-                    append(row)
-                    log(f"  -> status={row['status']} "
-                        f"ok={row['successful_requests']}/"
-                        f"{row['attempted_requests']} vram={row['peak_vram_mib']}MiB "
-                        f"oom={row['_oom']} ttft_p50={row['ttft_p50_ms']}ms")
-                    time.sleep(COOLDOWN)
-
-    if args.dry_run:
-        log("dry run: nothing executed")
-        return 0
-
-    results.write_repeats_tsv(all_rows, str(suite_root / "repeats.tsv"))
-    results.write_aggregate_tsv(results.aggregate(all_rows),
-                                str(suite_root / "aggregate.tsv"))
-    if args.suite == "reliability":
-        results.write_reliability_tsv(results.reliability_summary(all_rows),
-                                      str(suite_root / "reliability.tsv"))
-    _write_manifest(suite_root, bench, arms, quant, workload_sha,
-                    args.suite, seed, engine, args.cohort)
-    log(f"wrote repeats.tsv + aggregate.tsv ({len(all_rows)} rows)")
-    return 0
-
-
-def _write_manifest(suite_dir, bench, arms, quant, workload_sha, suite, seed,
-                    engine_name, cohort):
-    import datetime
-    commit = sh("git", "-C", str(ROOT), "rev-parse", "HEAD").stdout.strip()
-    gpu = sh("nvidia-smi", "--query-gpu=name,driver_version,memory.total",
-             "--format=csv,noheader,nounits").stdout.strip().splitlines()[0]
-    eng = config.engines().get(engine_name, {})
-    image = eng.get("image") or IMAGE
-    models = {}
-    for m in arms:
-        gguf = m["gguf_filename"]
-        sha = m.get("sha256")
-        models[gguf] = {
-            "display_name": m["display_name"],
-            "actual_parameter_count": m.get("actual_parameter_count"),
-            "sha256": sha,
-            "quantization": m["quantization"],
-            "gguf_source": m.get("gguf_source"),
-            "gguf_source_revision": m.get("gguf_source_revision"),
-            "upstream_repo": m["upstream_repo"],
-            "license": m.get("license"),
-        }
-    manifest = {
-        "suite": suite,
-        "cohort": cohort,
-        "git_commit": commit,
-        "aiperf_version": "0.12.0",
-        "engine": engine_name,
-        "engine_source": eng.get("source"),
-        "engine_commit": eng.get("commit"),
-        "image": image,
-        "gpu": gpu,
-        "serving_flags": SERVING_FLAGS,
-        "quantization": quant,
-        "workload_sha256": workload_sha,
-        "config": {
-            "concurrency": bench["concurrency"].get(suite),
-            "repeats": bench["repeats"].get(suite),
-            "requests_per_cell": bench["requests"].get(suite),
-            "warmup_requests": bench["warmup"].get(suite),
-            "output_tokens": bench["output_length"].get(suite, bench["output_length"]["default"]),
-            "seed": seed,
-            "temperature": 0, "ignore_eos": True, "cache_prompt": False,
-            "connection_reuse": CONNECTION_REUSE,
-            "ctx_size": CTX_SIZE, "parallel": PARALLEL,
-            "n_gpu_layers": N_GPU_LAYERS,
-        },
-        "models": models,
-        "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-    }
-    with open(suite_dir / "manifest.json", "w", encoding="utf-8") as f:
-        json.dump(manifest, f, indent=2)
+    aggregate_all_arms(out_dir)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()

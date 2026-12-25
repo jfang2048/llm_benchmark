@@ -1,216 +1,73 @@
-# Benchmark Methodology
+# Benchmark Methodology (`feature/A100`)
 
-For local extraction, masking and notes lookup, see the [Home Lab protocol](home-lab.md).
-For tests that vary one deployment setting per pair, see the [paired Home Lab trials](controlled.md).
+## 1. Design Principles
 
-## Purpose
+Moving from a 6 GiB consumer laptop GPU to an **80 GiB NVIDIA A100-SXM4** shifts the interesting engineering questions completely:
 
-This repository benchmarks **local LLM inference serving** on a constrained
-consumer GPU (NVIDIA RTX 3060 Laptop, 6 GiB VRAM). The current experiment
-answers one specific question:
+- Models below 32B parameters are excluded; every evaluated checkpoint has **32.8B to 122.6B (123B) parameters**.
+- Instead of struggling to fit a single 4B–8B quantized stream in 6 GiB, 80 GiB HBM2e allows us to compare:
+  1. **Architectural & domain specialization at 32.8B scale** (`Qwen2.5-32B-Instruct`, `Qwen3-32B`, `Qwen2.5-Coder-32B-Instruct`, `DeepSeek-R1-Distill-Qwen-32B`).
+  2. **Scaling from 32.8B to 70.6B, 72.7B, and 122.6B (123B) dense flagships** (`Llama-3.3-70B-Instruct`, `Qwen2.5-72B-Instruct`, `Mistral-Large-2407 123B`) on a single GPU without tensor-parallel communication overhead.
+  3. **Native 16-bit `bfloat16` (~63 GiB VRAM) vs 4-bit `NF4` (~20 GiB VRAM)** on identical `Qwen2.5-32B-Instruct` weights.
+  4. **Official MLPerf Inference LoadGen (`Offline`, `SingleStream`, `Server` Poisson arrivals)** alongside **concurrent batch scaling (`batch_size = 1, 2, 4, 8`)** and **prefill vs decode workload shapes**.
 
-> On identical hardware, with an identical pinned serving engine, quantization
-> and runtime settings, which of four mainstream 8-9B dense models — served in
-> IQ4_XS — sustains the same workload better in terms of latency, throughput,
-> reliability and resource use?
+Serving metrics and task capability metrics are kept strictly separate and never collapsed into a composite score.
 
-This is a **fixed-hardware deployment benchmark**, not a pure architecture
-comparison and not an evaluation of model quality.
+## 2. Subprocess Isolation & Cold-Start Measurement
 
-## Experimental design
+Sequential in-process loading of multiple 32B–72B models in Python leaves behind CUDA caching-allocator blocks and C++ quantization buffers that distort resident VRAM measurements. `bench/runner.py` spawns a fresh OS child process (`--single-arm <arm>`) for every deployment arm:
 
-The run is a **controlled model comparison**. Every variable except the model
-itself is held fixed:
+- `baseline_vram_mib` is verified near `0 MiB` before `AutoModelForCausalLM.from_pretrained`.
+- `load_time_s` measures end-to-end weight loading and GPU placement (`torch.cuda.synchronize()`).
+- `resident_vram_mib` records physical NVML GPU memory occupied by the loaded model prior to inference.
+- A warmup generation executes and clears transient buffers before timed trials begin.
 
-| Variable | Value (held fixed) |
-|---|---|
-| Inference engine | ggml-org/llama.cpp, pinned tag v0.4.0 (same binary for all models) |
-| Quantization | IQ4_XS |
-| GPU | NVIDIA RTX 3060 Laptop GPU (same device) |
-| Context size | 4096 (`--ctx-size 4096`) |
-| Parallel slots | 2 (`--parallel 2`) |
-| GPU offload | all layers (`--n-gpu-layers 999`) |
-| Batching | continuous batching (`--cont-batching`) |
-| Workload | identical raw-text prompts, identical order |
-| Sampling | `temperature=0`, `ignore_eos=true`, `cache_prompt=false` |
-| Output cap | 128 tokens |
-| Concurrency | 1, 2, 4, 6, 8 |
-| Repeats per cell | 3 |
-| Requests per cell | 60 (after 5 warmup) |
-| Random seed | 42 |
+## 3. Exact Token-Controlled Serving Suites
 
-The single **independent variable** is the model package — checkpoint,
-architecture, and tokenizer together. Model order is rotated between repeats
-to reduce temporal/thermal order bias.
+### First-Token & Decode Instrumentation (`FirstTokenTimer`)
 
-## Compact 4B short capacity sweep
+Inside `model.generate`, a custom `LogitsProcessor` calls `torch.cuda.synchronize()` and records `first_token_ts` immediately upon completion of step 0 (the prefill forward pass producing the first output token's logits):
 
-The compact sweep uses the same RTX 3060 Laptop GPU, pinned upstream
-llama.cpp binary, prompt bytes, and sampling policy as the full 8-9B sweep.
-All four text-serving artifacts use Q4_K_M with the same 4096 context
-and two server slots. The GGUF publishers and their quantization inputs
-vary by model and are identified in the manifest.
+- **Time To First Token (`ttft_ms`)**: `(first_token_ts - t_start) * 1000`
+- **Prefill Throughput (`prefill_tps`)**: `(batch_size * isl) / (first_token_ts - t_start)`
+- **Inter-Token Latency (`itl_ms`)**: `(t_end - first_token_ts) * 1000 / (osl - 1)`
+- **Per-Stream Decode Speed (`stream_decode_tps`)**: `(osl - 1) / (t_end - first_token_ts)`
+- **Aggregate Output Throughput (`output_tps`)**: `(batch_size * osl) / (t_end - t_start)`
 
-| Setting | Compact sweep |
-|---|---|
-| Suite | `capacity_short` |
-| Client concurrency | 1, 2, 4 |
-| Requests per repeat | 12 measured, plus 2 warmup |
-| Repeats per model and concurrency | 2, with rotated model order |
-| Output cap | 64 generated tokens |
-| Transport | Streaming chat, no connection reuse |
+Token counts are strictly controlled: input tensors are sliced to exact `isl` token IDs across every batch row, and generation enforces `min_new_tokens = osl`, `max_new_tokens = osl`, `do_sample = False`.
 
-The short run estimates serving trade-offs within the compact cohort.
-The different output cap, sample size, and quantization prevent a
-controlled comparison against the full 8-9B or Spark figures. Each condition
-has 24 measured requests, so report the observed successes alongside latency
-and throughput. The separate 200-request reliability protocol applies to
-the full sweeps. See [measured results](results.md#compact-4b-short-capacity).
+### Suite A: `batch_capacity`
 
-## Reference baseline (Spark-X2.5-4B)
+- Fixed `ISL = 128`, `OSL = 128`, `repeats = 2` across `batch_size` $\in \{1, 2, 4, 8\}$.
+- Quantifies how A100 HBM2e bandwidth amortizes weight reads across concurrent sequences and where compute saturation increases TTFT.
 
-In addition to the size-matched 8-9B cohort, Spark-X2.5-4B is benchmarked with
-the **same machine, same AIPerf version, same semantic prompt dataset, same
-sampling policy, same metric definitions, same reliability methodology, and
-same result schema**. It is reported as a
-**fixed-hardware cross-cohort reference**, not as a competitor.
+### Suite B: `shape`
 
-Spark differs from the cohort in parameter count, serving fork, and
-quantization provenance, each of which rules out an apples-to-apples model
-comparison:
+- Fixed `batch_size = 1` across four `ISL -> OSL` profiles:
+  - `short_chat` (`128 -> 128`)
+  - `structured_extract` (`512 -> 192`)
+  - `long_context_rag` (`2048 -> 128`)
+  - `long_generation` (`256 -> 384`)
 
-| Variable | Mainstream 8-9B | Spark reference |
-|---|---|---|
-| Parameter count | 8.0-9.4B | 4.11B |
-| Engine | ggml-org/llama.cpp v0.4.0 | XHToken llama.cpp fork (pinned commit) |
-| Quantization | IQ4_XS (Bartowski-published) | IQ4_XS (locally quantized from official FP16) |
+### Suite C: Official MLPerf Inference (`mlcommons-loadgen 6.0.17`)
 
-Because the engine and quantization provenance differ, Spark-vs-8B results are
-**not a pure model comparison** — they are a fixed-hardware reference point.
-The dashboard labels Spark as `REFERENCE / 4B` and never computes a
-size-matched winner across the two cohorts.
+- Executes `TestScenario.Offline`, `TestScenario.SingleStream`, and `TestScenario.Server` (Poisson arrival schedule drained by a dynamic-batching GPU worker thread) with `use_token_latencies = True` and `FirstTokenComplete` token-level callbacks. See [mlperf.md](mlperf.md) for the full SUT/QSL design and SLO definitions (`TTFT <= 2000 ms`, `TPOT <= 200 ms`).
 
-## Workload
+## 4. 10 Hz NVML Hardware & Energy Telemetry
 
-The workload is 100 synthetic English prompts (20 base cases x 5 textual
-variants, tagged `case_id=NNN`). All prompts are SRE/systems/inference-themed
-and contain no personal data. The same prompt bytes are sent to every model in
-the same order. AIPerf is configured with `cache_prompt=false` on every request
-to remove prompt-cache reuse as a confounder.
+During every timed generation window, `GpuTelemetrySampler` polls `pynvml` every `100 ms` for instantaneous board power (`W`), physical memory used (`MiB`), SM utilization (`%`), and GPU temperature (`°C`). Total GPU energy (`gpu_energy_j`) is computed via trapezoidal integration of power over time, yielding **Joules per generated output token (`j_per_output_token`)**.
 
-## Two fairness views
+## 5. Multi-Domain Verifiable Capability Suite (16 Tasks)
 
-Two distinct workloads are measured and **never merged into one score**:
+Each deployment runs 16 deterministic (`do_sample = False`) tasks across four categories (`configs/tasks.jsonl`):
 
-1. **Semantic workload** — identical user-visible prompt bytes, identical output
-   token cap, identical serving settings. Answers: *"which model serves the
-   same user workload faster?"* (capacity, reliability, soak).
+1. **Bilingual Nested JSON Extraction (`json_01`..`json_04`, EN & ZH)** — Verifies exact schema keys, nested array ordering/lengths, and multi-line invoice/contract arithmetic.
+2. **Executable Python Software Engineering (`code_01`..`code_04`)** — Synthesizes data structures and algorithms (`TTLCache`, lexicographical cycle-detecting topological sort, $O(N \log N)$ weighted interval scheduling, exact sliding-window medians), graded by executing isolated `unittest`/assertion suites in `subprocess.run`.
+3. **Mathematical Reasoning (`math_01`..`math_04`)** — Multi-step combinatorics, cluster goodput volume, Bayesian posterior precision, and modular exponentiation.
+4. **Strict Structural & Lexical Constraints (`inst_01`..`inst_04`, EN & ZH)** — Exact non-empty line counts, mandatory line prefixes, required domain terms, forbidden words, and word-count ceilings.
 
-2. **Token-controlled workload** — controlled ISL and OSL, using **each model's
-   own tokenizer** so the input length reflects that model's actual token
-   count. Answers: *"how does each model behave at a given token shape?"*
-   (shape suite).
+### Strict Raw Contract vs Adapter Recovery
 
-The two views answer different questions and are reported in separate result
-files; cross-model tokens/s remains secondary because the tokenizers differ.
-
-## Reliability-gated methodology
-
-The benchmark requires transport success **&ge; 99.5%** before any performance
-cell is accepted as a ranking point.
-
-### Reliability gate
-
-AIPerf's default pooled connection reuse raced with the llama.cpp HTTP server
-closing keep-alive connections, so every request uses
-`--connection-reuse-strategy never`. A parsed-but-unstable cell is marked
-`UNSTABLE` and is never presented as valid. The reliability suite reports, per
-model and concurrency: attempted / successful / failed requests, observed
-success rate, a Wilson 95% confidence interval, and the classified error types.
-
-### Terminology
-
-Runs are classified explicitly, and a parsed-but-unstable run is never called
-"valid":
-
-- `pass_runs` / `unstable_runs` / `failed_runs` — repeats by outcome.
-- `parsed_runs` — repeats whose results were successfully parsed
-  (`pass_runs` + `unstable_runs`).
-- `attempted_requests` / `successful_requests` / `failed_requests` — request
-  counts within a cell.
-- Latency metrics are always over **successful requests** and labeled as such.
-
-### Suites
-
-| Suite | Question it answers | Key metrics |
-|---|---|---|
-| `capacity_short` | How do compact models serve a short workload? | TTFT, output tok/s, peak VRAM, observed successes |
-| `reliability` | Is transport stable enough to measure? | success rate, Wilson CI, error classification |
-| `capacity` | What throughput does the model sustain vs concurrency? | request throughput, error rate, latency |
-| `shape` | How does the model behave under controlled ISL/OSL? | TTFT/ITL vs token shape |
-| `open-loop` | How much Poisson load is achieved before saturation? | achieved request throughput, transport success rate |
-| `startup` | How long does process cold start take? | container start, model ready, first token |
-| `soak` | Does sustained load cause thermal degradation? | GPU temp/power/util, SM clock |
-| `sessions` | How does latency grow with conversation context? | TTFT by turn index |
-| `llama-bench` | Raw engine token throughput? | pp512 / tg128 tokens/s (kept separate from AIPerf serving numbers) |
-
-### Energy metric
-
-`gpu_energy_j` is a **GPU-side energy estimate** (integral of 500 ms
-`nvidia-smi` power sampling over the telemetry window, including warmup/idle).
-It is not full-system energy and is not MLPerf Power compliant; derived
-`gpu_j_per_request` / `gpu_j_per_output_token` carry the same caveat.
-
-## Metric definitions
-
-| Metric | Meaning | Better |
-|---|---|---|
-| **TTFT** (time to first token) | Latency from request dispatch to the first streamed token. | lower |
-| **ITL** (inter-token latency) | Mean time between consecutive output tokens. | lower |
-| **E2E latency** | Total time to complete a request. | lower |
-| **Request throughput** | Completed requests per second at a given concurrency. | higher |
-| **Output token throughput** | Output tokens generated per second. | higher |
-| **Error rate** | Fraction of requests that failed. | lower |
-| **Peak VRAM** | Maximum GPU memory used during the cell. Efficiency, not quality. | lower |
-| **Peak power** | Maximum GPU power draw during the cell. Efficiency. | lower |
-
-p50/p95 refer to percentiles over the requests in a cell. p95 matters because
-tail latency, not the mean, usually defines an inference SLO.
-
-### Why concurrency changes both throughput and latency
-
-Raising concurrency can increase **aggregate** throughput (the GPU stays busy),
-but it usually increases **per-request** latency (requests queue and share
-compute). The two must be read together with error rate: a higher-throughput
-configuration that also fails more requests is not the better serving result.
-
-### The 6 GiB VRAM constraint
-
-6 GiB of VRAM is a hard deployment constraint. It forces IQ4_XS quantization
-and a 4096-token serving context, and it bounds the maximum concurrency before
-the scheduler runs out of memory. Admission tests confirmed all four models fit
-without CPU offload at this policy (peak 5.1 GiB for GLM-4-9B); any CPU-offload
-variant would be recorded explicitly.
-
-## Aggregation
-
-Each cell (model x concurrency x repeat) yields one AIPerf summary. The
-aggregate reports the **mean and 95% confidence interval** (t-distribution)
-across the 3 repeats per (model, concurrency). The raw per-repeat values are
-published alongside the aggregate (`repeats.tsv`) and are more transparent than
-a pretended tight confidence interval.
-
-## Fairness and limitations
-
-- This is a **deployment benchmark**, not an evaluation of model *quality*
-  (accuracy, reasoning). It measures serving cost, not output correctness.
-- **Output token throughput is secondary across models**: the four models
-  tokenize identical text differently, so cross-model tokens/s is not directly
-  comparable. Request-level latency and throughput are the fair basis.
-- One GPU, one laptop, one driver version. Results are representative of this
-  exact environment, not a general ranking.
-- The models have different architectures and vocabularies; a similar parameter
-  count does not imply identical compute cost.
-
-See `docs/experiment-history.md` for the earlier 4B cohort and the engine
-comparison work this methodology evolved from.
+Every task is scored twice:
+- **Strict Raw (`strict_pass`)**: Grades the raw string directly against the prompt's formatting contract (e.g., raw `json.loads` with no code fences, or `FINAL_ANSWER: <num>` with no preamble).
+- **Adapter Recovered (`recovered_pass`)**: Strips `<think>...</think>` reasoning blocks and unwraps a single Markdown code fence before running the exact same programmatic verifier. This quantifies how much capability is hidden behind reasoning traces or Markdown habits.

@@ -1,92 +1,70 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
+  "hardware_target": {
+    "gpu_name": "NVIDIA A100-SXM4-80GB",
+    "vram_mib": 81920,
+    "architecture": "Ampere (SM80)",
+    "compute_dtype": "bfloat16",
+    "attention_backend": "PyTorch Flash SDPA"
+  },
+  "batch_capacity": {
+    "isl": 128,
+    "osl": 128,
+    "batch_sizes": [1, 2, 4, 8],
+    "warmup_tokens": 16,
+    "repeats": 1
+  },
   "shape_profiles": {
-    "order": ["short_chat", "balanced", "summarization", "rag_medium", "generation"],
+    "order": [
+      "short_chat",
+      "structured_extract",
+      "long_context_rag",
+      "long_generation"
+    ],
     "profiles": {
-      "short_chat": {"isl": 128, "osl": 128},
-      "balanced": {"isl": 256, "osl": 256},
-      "summarization": {"isl": 512, "osl": 128},
-      "rag_medium": {"isl": 768, "osl": 128},
-      "generation": {"isl": 128, "osl": 512}
-    }
+      "short_chat": {
+        "isl": 128,
+        "osl": 128,
+        "label": "Short Chat (128 -> 128)"
+      },
+      "structured_extract": {
+        "isl": 512,
+        "osl": 192,
+        "label": "Structured Extract (512 -> 192)"
+      },
+      "long_context_rag": {
+        "isl": 2048,
+        "osl": 128,
+        "label": "Long-Context RAG (2048 -> 128)"
+      },
+      "long_generation": {
+        "isl": 256,
+        "osl": 384,
+        "label": "Extended Generation (256 -> 384)"
+      }
+    },
+    "repeats": 1
   },
-  "concurrency": {
-    "capacity": [1, 2, 4, 6, 8],
-    "shape": [1, 4],
-    "reliability": [1, 4],
-    "backend": [1, 2, 4],
-    "capacity_short": [1, 2, 4]
+  "task_evaluation": {
+    "tasks_file": "configs/tasks.jsonl",
+    "temperature": 0.0,
+    "max_new_tokens_standard": 384,
+    "max_new_tokens_reasoning": 640,
+    "code_timeout_sec": 8
   },
-  "repeats": {
-    "capacity": 3,
-    "shape": 1,
-    "reliability": 1,
-    "backend": 4,
-    "startup": 3,
-    "capacity_short": 2
+  "mlperf": {
+    "isl": 128,
+    "osl": 64,
+    "qsl_size": 16,
+    "max_batch_size": 8,
+    "offline_query_count": 16,
+    "singlestream_query_count": 6,
+    "server_query_count": 12,
+    "server_target_qps": 0.25,
+    "ttft_slo_ms": 2000.0,
+    "tpot_slo_ms": 200.0
   },
-  "requests": {
-    "capacity": 60,
-    "shape": 60,
-    "reliability": 200,
-    "backend": 80,
-    "sessions": 80,
-    "open_loop": 200,
-    "startup": 1,
-    "soak": 1,
-    "capacity_short": 12
-  },
-  "warmup": {
-    "capacity": 5,
-    "shape": 5,
-    "reliability": 10,
-    "backend": 5,
-    "sessions": 5,
-    "open_loop": 10,
-    "startup": 0,
-    "capacity_short": 2
-  },
-  "output_length": {
-    "default": 128,
-    "sessions": 64,
-    "startup": 16,
-    "capacity_short": 64
-  },
-  "reliability": {
-    "min_success_pct": 99.5,
-    "connection_reuse": "never"
-  },
-  "thermal": {
-    "max_start_temp_c": 70,
-    "thermal_limit_c": 85,
-    "vram_limit_mib": 6000
-  },
-  "timeouts": {
-    "cell_seconds": 1800,
-    "startup_seconds": 180,
-    "request_seconds": 180,
-    "temp_wait_seconds": 120
-  },
-  "open_loop": {
-    "load_fractions": [0.5, 0.75, 0.9, 1.0, 1.1],
-    "max_concurrency": 16,
-    "slo_profiles": {
-      "interactive": {"ttft_ms": 500, "tpot_ms": 30},
-      "server": {"ttft_ms": 2000, "tpot_ms": 100}
-    }
-  },
-  "soak": {
-    "duration_seconds": 600,
-    "load_fraction": 0.75
-  },
-  "sessions": {
-    "conversations": 20,
-    "turns": 3
-  },
-  "sampling": {
-    "temperature": 0,
-    "ignore_eos": true,
-    "cache_prompt": false,
-    "seed": 42
+  "telemetry": {
+    "sample_interval_sec": 0.1
   }
 }

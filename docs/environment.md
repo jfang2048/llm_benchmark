@@ -1,79 +1,49 @@
-# Environment
+# Hardware & Software Environment
 
-The [Home Lab article](home-lab.md#wsl2-is-part-of-the-machine) records the current WSL2 experiment.
+All measurements on `feature/A100` are captured directly on an **NVIDIA A100-SXM4-80GB** accelerator with high-speed local NVMe scratch storage. Exact runtime versions are recorded automatically in `results/current/a100-80gb/manifest.json`.
 
-Reproducibility environment for the current 8-9B benchmark. Hardware and
-software values are captured from the machine and also encoded in each suite's
-`results/current/<suite>/manifest.json`.
+## Hardware Profile
 
-## Hardware
-
-| Component | Value |
+| Component | Specification |
 |---|---|
-| GPU | NVIDIA GeForce RTX 3060 Laptop GPU |
-| VRAM | 6144 MiB (6 GiB) |
-| GPU driver | 610.74 |
-| CUDA | 13.3 |
-| CPU | AMD Ryzen 7 6800H with Radeon Graphics (16 logical CPUs) |
-| Platform | WSL2 (Ubuntu 24.04) |
+| GPU | NVIDIA A100-SXM4-80GB (Ampere SM80) |
+| GPU Memory | 81,920 MiB (80 GiB HBM2e, ~2.0 TB/s memory bandwidth) |
+| GPU TDP / Power Cap | 400 W (monitored at 10 Hz via NVML) |
+| Precision Support | Native `bfloat16` Tensor Cores + INT4/NF4 weight dequantization |
+| Model Cache Storage | Local NVMe scratch (`/mnt/local-scratch/hf_cache`, 369 GiB capacity) |
 
-## Software
+## Software Stack
 
-| Component | Version |
+| Layer | Version / Configuration |
 |---|---|
-| Docker | 29.7.2 |
-| AIPerf | 0.12.0 |
-| llama.cpp (8-9B) | ggml-org/llama.cpp, pinned tag `v0.4.0`, built against CUDA 13.3, arch 86 |
-| llama.cpp (Spark) | XHToken llama.cpp fork, pinned commit (see `configs/models.json`) |
-| Serving images | `llama-cpp-upstream:v0.4.0` (8-9B), `spark-x25-llama:cuda13` (Spark) |
+| OS / Kernel | Linux x86_64 |
+| NVIDIA Driver / CUDA | Driver `580.82.07`, CUDA `13.0` (`torch` `+cu130`) |
+| PyTorch | `2.14.1+cu130` (`torch.backends.cuda.flash_sdp_enabled() == True`) |
+| Attention Kernel | PyTorch Flash SDPA (`attn_implementation="sdpa"`) |
+| Transformers | `5.24.1` |
+| Quantization Backend | `bitsandbytes 0.51.0` (4-bit NF4, double quantization, `bfloat16` compute) |
+| Hardware Telemetry | `nvidia-ml-py` (`pynvml`) sampling at 100 ms intervals |
 
-Two engine profiles are pinned in `configs/models.json`:
+## Storage Hygiene for 32B–72B Weights
 
-- `upstream_llama_cpp` — mainstream 8-9B cohort.
-- `xhtoken_llama_cpp` — Spark-X2.5-4B reference.
+A full 32B–72B model sweep downloads ~190 GiB of safetensors shards. Storing Hugging Face blobs on a small root overlay filesystem quickly triggers `ENOSPC`. On this machine:
 
-## Models (current cohort, IQ4_XS)
+1. `HF_HOME` (and `/root/.cache/huggingface`) is routed to `/mnt/local-scratch/hf_cache` on the dedicated 369 GiB NVMe scratch volume.
+2. `bench/runner.py` includes an automatic disk-headroom guard (`_maybe_prune_hf_cache`) that prunes completed model caches if free scratch space drops below 75 GiB before pulling 70B/72B weights.
+3. Each model runs in a dedicated child process (`python3 -m bench.runner --single-arm <arm>`), guaranteeing that GPU HBM2e returns to `0 MiB` before the next model loads.
 
-| Model | File | SHA256 |
-|---|---|---|
-| Qwen3-8B | `Qwen3-8B-IQ4_XS.gguf` | `0f69fe02…` |
-| DeepSeek-R1-Distill-Llama-8B | `DeepSeek-R1-Distill-Llama-8B-IQ4_XS.gguf` | `a076a5f7…` |
-| GLM-4-9B-0414 | `GLM-4-9B-0414-IQ4_XS.gguf` | `c85b661e…` |
-| Yi-1.5-9B-Chat | `Yi-1.5-9B-Chat-IQ4_XS.gguf` | `acf00531…` |
+## Reproducing the Benchmark
 
-### Reference model
+```bash
+# 1. Validate configs and run unit tests
+make validate test
 
-| Model | File | SHA256 | Quantization |
-|---|---|---|---|
-| Spark-X2.5-4B | `Spark-X2.5-4B-IQ4_XS.gguf` | `e164454e…` | IQ4_XS |
+# 2. Run all 32B-72B benchmarks on NVIDIA A100 80GB (resumable per arm)
+make benchmark
 
-Full SHA256 values and GGUF sources are in `configs/models.json`. The 8-9B
-GGUFs are IQ4_XS artifacts from the same GGUF publisher (bartowski), each
-pinned by SHA256; the Spark IQ4_XS is quantized locally from the official FP16
-GGUF with the pinned XHToken fork.
+# 3. Rebuild figures (SVG + PNG) and static interactive dashboard (docs/index.html)
+make report
 
-## Serving configuration (llama.cpp)
-
-All models run the identical command (only `--model` and `--alias` differ),
-regardless of engine profile:
-
+# 4. Run repository hygiene & security gate
+make security
 ```
---model /models/<file>.gguf --alias <name> \
-  --host 0.0.0.0 --port 8000 \
-  --ctx-size 4096 --parallel 2 --cont-batching --metrics --n-gpu-layers 999
-```
-
-## Reproducing this environment
-
-1. WSL2 + Ubuntu 24.04 with the NVIDIA Windows driver and the NVIDIA Container
-   Toolkit inside the distro.
-2. Docker with GPU passthrough (`docker run --rm --gpus all … nvidia-smi`).
-3. `make setup` — builds both engine images (`scripts/build.sh`) and acquires
-   the current models (`scripts/download_models.sh`: the four IQ4_XS GGUFs plus
-   the Spark reference, quantized from the official FP16).
-4. `make smoke` — runs `scripts/admit.sh`, the registry-driven admission gate
-   for both cohorts (healthcheck, `/v1/models`, generation, 20-request smoke,
-   VRAM/OOM).
-
-Run `./scripts/preflight.sh` to validate a new machine against these
-requirements.

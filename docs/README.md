@@ -1,59 +1,33 @@
-# Documentation
+# Documentation Index (`feature/A100`)
 
-This repository runs two independent evaluation layers. They are never merged
-into one score.
+This standalone branch (`feature/A100`) benchmarks **large-scale open-weight LLMs (32.8B to 72.7B parameters)** natively on an **NVIDIA A100-SXM4-80GB** (`81,920 MiB` HBM2e) GPU. It is intentionally maintained separately from `main` (which targets constrained 6 GiB laptop inference) and is **not intended to be merged into `main`**.
 
-## Home Lab
+Two orthogonal evaluation layers are measured on identical hardware and reported without combining them into an artificial single score:
 
-The [expanded study](fresh.md) replays 192 distinct cases per deployment,
-including a recent public email extraction dataset and a bilingual holdout.
-The [model refresh](model-refresh.md) adds new checkpoints under that same 192-case protocol.
-The [troubleshooting knowledge base](troubleshooting.md) records symptoms, evidence and recovery steps.
+1. **Serving & Hardware Telemetry Layer** — Measures batch concurrency scaling (`batch_size` 1 to 8), workload context/output shapes (up to 2,048-token prefill and 384-token generation), exact prefill Time To First Token (`TTFT`), Inter-Token Latency (`ITL`), steady-state decode speed, 10 Hz NVML board power (`W`), integrated energy per token (`J/tok`), and HBM2e memory footprint (`MiB`), plus a native **16-bit BF16 vs 4-bit NF4** precision study.
+2. **Verifiable Multi-Domain Capability Layer** — Evaluates deterministic greedy outputs across 16 programmatic tasks spanning **Bilingual (EN/ZH) Nested JSON Extraction**, **Unit-Tested Python Software Engineering**, **Mathematical Reasoning**, and **Strict Structural Instruction Constraints**, comparing strict raw output compliance against adapter recovery (stripping `<think>` reasoning traces and Markdown code fences).
 
-Start with the [local task benchmark](home-lab.md) for the WSL2 setup,
-response budgets and how to reproduce the results. The [scorecard](home-lab-results.md)
-covers all thirteen deployments. The [lightweight report](lightweight.md)
-compares the four additions and their VRAM at three context settings.
-The [paired trials](controlled.md) isolate checkpoint size, context allocation,
-client concurrency and the serving build.
+## Core Documentation (English)
 
-## 1. Serving benchmark (fixed-hardware inference)
-
-Measures serving performance under one GPU / engine / quantization policy:
-latency, throughput, VRAM, reliability.
-
-| Doc | What it covers |
+| Document | Coverage |
 |---|---|
-| [methodology.md](methodology.md) | How the serving benchmark works: workload, fairness views, metrics. |
-| [results.md](results.md) | Measured serving results, including the compact 4B comparison. |
-| [engine.md](engine.md) | Engine setup: upstream llama.cpp v0.4.0 vs the XHToken fork. |
-| [environment.md](environment.md) | Hardware/software environment and reproducibility. |
-| [model-selection.md](model-selection.md) | Why these models; size-controlled cohort rationale. |
-| [experiment-history.md](experiment-history.md) | Earlier cohorts and the engine A/B (llama.cpp vs vLLM) work. |
-| [troubleshooting.md](troubleshooting.md) | Serving failure modes observed in practice. |
+| [results.md](results.md) | Complete measured findings across all 32B–123B deployments, MLPerf Inference scenarios, batch scaling, BF16 vs NF4 precision, and 16-task capability tables. |
+| [mlperf.md](mlperf.md) | Official MLCommons LoadGen (`mlcommons-loadgen 6.0`) LLM integration (`Offline`, `SingleStream`, `Server` Poisson arrivals, `FirstTokenComplete` TTFT & TPOT). |
+| [methodology.md](methodology.md) | Experimental protocol, token-controlled batch/shape sweeps, LogitsProcessor TTFT timing, NVML energy integration, and task verifiers. |
+| [model-selection.md](model-selection.md) | Selection rationale, parameter counts, quantization modes, and licenses for the 32.8B–72.7B cohort. |
+| [environment.md](environment.md) | NVIDIA A100-SXM4-80GB hardware specs, NVMe scratch storage layout, CUDA/PyTorch/Flash-SDPA software stack, and reproduction commands. |
+| [architecture.md](architecture.md) | Repository architecture, subprocess-isolated GPU execution flow, and data-to-dashboard pipeline. |
+| [troubleshooting.md](troubleshooting.md) | High-VRAM engineering pitfalls and fixes (Transformers v5 `BatchEncoding`, NVMe cache routing, CUDA fragmentation, `<think>` token budgets). |
+| [references.md](references.md) | Cited systems and quantization literature (NF4/QLoRA, FlashAttention-2, roofline prefill vs decode analysis, reasoning distillation). |
 
-## 2. Coding / software-engineering capability
+## Interactive Dashboard & Figures
 
-Measures model coding ability, split into direct coding and agentic SWE.
-
-| Doc | What it covers |
-|---|---|
-| [capability-methodology.md](capability-methodology.md) | How capability is measured, served, and normalized. |
-| [capability-results.md](capability-results.md) | Capability results (EvalPlus, admission, SWE). |
-| [benchmark-selection.md](benchmark-selection.md) | Which benchmarks and why; what each measures. |
-| [capability-troubleshooting.md](capability-troubleshooting.md) | Capability problems + solutions (P0-P18 + implementation fixes). |
-
-## Cross-cutting
-
-| Doc | What it covers |
-|---|---|
-| [architecture.md](architecture.md) | Repository structure and how the layers fit together. |
-| [references.md](references.md) | Frontier related work: inference engines, KV-cache quantization, reasoning-model serving, agentic-coding benchmark landscape (cited). |
+- **Static Interactive Webpage**: [index.html](index.html) (rendered client-side with vendored `assets/plotly.min.js` from `data/current.json`)
+- **Vector & High-DPI Figures**: `assets/figures/a100-*.svg` and `assets/figures/a100-*.png`
 
 ## 中文文档 (Chinese)
 
-| Doc | 内容 |
+| 文档 | 内容说明 |
 |---|---|
-| [zh/home-lab.md](zh/home-lab.md) | 6 GiB 笔记本上的本地模型选择。 |
-| [zh/problems-and-solutions.md](zh/problems-and-solutions.md) | 问题与解决方法总结（设计问题 + 实现问题 + 为什么）。 |
-| [zh/results-analysis.md](zh/results-analysis.md) | 结果分析：模型差异、原因、推理框架对比、前沿调研。 |
+| [zh/results-analysis.md](zh/results-analysis.md) | A100 80GB 环境下 32B–72B 开源大模型实测结果深度分析（吞吐扩展、显存/能耗、BF16 vs NF4 精度对比及四领域能力拆解）。 |
+| [zh/problems-and-solutions.md](zh/problems-and-solutions.md) | 从 6 GiB 笔记本迁移至 A100 80GB 的工程清理、磁盘扩容、进程级显存隔离与评测架构重构总结。 |

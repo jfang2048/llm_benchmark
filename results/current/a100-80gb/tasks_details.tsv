@@ -1,0 +1,129 @@
+arm	task_id	category	title	input_tokens	output_tokens	ttft_ms	latency_s	output_tps	peak_vram_mib	strict_pass	recovered_pass	emitted_thinking	note
+qwen25_32b	json_01	json_extraction	EN Cloud Incident Postmortem Schema	258	97	180.56	9.963	9.74	21243.19	1	1	0	strict_json_ok
+qwen25_32b	json_02	json_extraction	EN Cloud Invoice Arithmetic Reconciliation	212	82	161.12	8.605	9.53	21243.19	0	0	0	invalid_or_mismatched_json
+qwen25_32b	json_03	json_extraction	ZH Enterprise GPU Procurement Contract	241	73	157.77	7.608	9.59	21243.19	0	0	0	invalid_or_mismatched_json
+qwen25_32b	json_04	json_extraction	Bilingual Release Security Audit Extraction	206	87	163.03	9.247	9.41	21243.19	1	1	0	strict_json_ok
+qwen25_32b	code_01	code_generation	LRU Cache with Explicit Per-Key TTL	201	265	161.01	27.687	9.57	21243.19	0	1	0	tests_passed
+qwen25_32b	code_02	code_generation	Lexicographical Topological Build Resolver	138	208	158.51	21.603	9.63	21243.19	0	1	0	tests_passed
+qwen25_32b	code_03	code_generation	Weighted Interval Scheduling (O(N log N) DP)	157	164	164.49	16.933	9.69	21243.19	0	0	0	AssertionError:['AssertionError']
+qwen25_32b	code_04	code_generation	Exact Sliding-Window Medians	125	148	149.47	15.161	9.76	21243.19	0	1	0	tests_passed
+qwen25_32b	math_01	math_reasoning	Constrained Committee Combinatorics	94	9	147.05	0.955	9.42	21243.19	0	0	0	math_mismatch
+qwen25_32b	math_02	math_reasoning	Cluster Goodput Token Volume	126	12	142.53	1.254	9.57	21243.19	0	0	0	math_mismatch
+qwen25_32b	math_03	math_reasoning	Bayesian Anomaly Alert Precision	126	11	144.55	1.15	9.56	21243.19	0	0	0	math_mismatch
+qwen25_32b	math_04	math_reasoning	Modular Exponentiation Remainder	72	8	143.25	0.842	9.51	21243.19	0	0	0	math_mismatch
+qwen25_32b	inst_01	instruction_following	Strict 5-Line A100 KV-Cache Checklist	168	90	152.82	9.266	9.71	21243.19	1	1	0	constraints_ok
+qwen25_32b	inst_02	instruction_following	Strict 4-Line Zero-Downtime Rollout Protocol	138	55	158.54	5.636	9.76	21243.19	1	1	0	constraints_ok
+qwen25_32b	inst_03	instruction_following	Strict 3-Line Serving Telemetry Glossary	150	57	157.68	5.904	9.65	21243.19	1	1	0	constraints_ok
+qwen25_32b	inst_04	instruction_following	ZH Strict 4-Line NF4 Quantization Summary	171	101	160.66	10.447	9.67	21243.19	1	1	0	constraints_ok
+qwen3_32b	json_01	json_extraction	EN Cloud Incident Postmortem Schema	241	97	187.92	17.335	5.6	21187.19	1	1	0	strict_json_ok
+qwen3_32b	json_02	json_extraction	EN Cloud Invoice Arithmetic Reconciliation	195	94	188.29	12.197	7.71	21187.19	0	0	0	invalid_or_mismatched_json
+qwen3_32b	json_03	json_extraction	ZH Enterprise GPU Procurement Contract	224	73	189.68	9.579	7.62	21187.19	0	0	0	invalid_or_mismatched_json
+qwen3_32b	json_04	json_extraction	Bilingual Release Security Audit Extraction	189	87	189.2	16.101	5.4	21187.19	1	1	0	strict_json_ok
+qwen3_32b	code_01	code_generation	LRU Cache with Explicit Per-Key TTL	184	251	185.35	36.498	6.88	21187.19	0	1	0	tests_passed
+qwen3_32b	code_02	code_generation	Lexicographical Topological Build Resolver	121	205	449.95	29.012	7.07	21187.19	0	1	0	tests_passed
+qwen3_32b	code_03	code_generation	Weighted Interval Scheduling (O(N log N) DP)	140	199	184.78	30.689	6.48	21187.19	0	0	0	AssertionError:['AssertionError']
+qwen3_32b	code_04	code_generation	Exact Sliding-Window Medians	108	426	177.18	63.634	6.69	21187.19	0	0	0	AssertionError:['IndexError: list index out of range']
+qwen3_32b	math_01	math_reasoning	Constrained Committee Combinatorics	77	335	326.68	49.045	6.83	21187.19	0	1	0	math_ok
+qwen3_32b	math_02	math_reasoning	Cluster Goodput Token Volume	109	362	172.36	53.807	6.73	21187.19	0	1	0	math_ok
+qwen3_32b	math_03	math_reasoning	Bayesian Anomaly Alert Precision	109	11	339.97	2.998	3.67	21187.19	1	1	0	math_ok
+qwen3_32b	math_04	math_reasoning	Modular Exponentiation Remainder	55	448	349.94	63.553	7.05	21187.19	0	0	0	math_mismatch
+qwen3_32b	inst_01	instruction_following	Strict 5-Line A100 KV-Cache Checklist	151	95	187.65	12.659	7.5	21187.19	1	1	0	constraints_ok
+qwen3_32b	inst_02	instruction_following	Strict 4-Line Zero-Downtime Rollout Protocol	121	68	211.88	12.996	5.23	21187.19	1	1	0	constraints_ok
+qwen3_32b	inst_03	instruction_following	Strict 3-Line Serving Telemetry Glossary	133	54	306.32	10.16	5.32	21187.19	1	1	0	constraints_ok
+qwen3_32b	inst_04	instruction_following	ZH Strict 4-Line NF4 Quantization Summary	154	82	200.26	10.844	7.56	21187.19	1	1	0	constraints_ok
+qwen25_coder_32b	json_01	json_extraction	EN Cloud Incident Postmortem Schema	258	97	180.39	9.964	9.73	21187.19	1	1	0	strict_json_ok
+qwen25_coder_32b	json_02	json_extraction	EN Cloud Invoice Arithmetic Reconciliation	212	91	155.82	9.367	9.72	21187.19	0	0	0	invalid_or_mismatched_json
+qwen25_coder_32b	json_03	json_extraction	ZH Enterprise GPU Procurement Contract	241	73	157.7	7.516	9.71	21187.19	0	0	0	invalid_or_mismatched_json
+qwen25_coder_32b	json_04	json_extraction	Bilingual Release Security Audit Extraction	206	87	153.28	8.878	9.8	21187.19	1	1	0	strict_json_ok
+qwen25_coder_32b	code_01	code_generation	LRU Cache with Explicit Per-Key TTL	201	238	154.96	24.294	9.8	21187.19	1	1	0	tests_passed
+qwen25_coder_32b	code_02	code_generation	Lexicographical Topological Build Resolver	138	200	156.91	20.482	9.76	21187.19	1	1	0	tests_passed
+qwen25_coder_32b	code_03	code_generation	Weighted Interval Scheduling (O(N log N) DP)	157	187	158.1	19.172	9.75	21187.19	0	0	0	AssertionError:['AssertionError']
+qwen25_coder_32b	code_04	code_generation	Exact Sliding-Window Medians	125	180	145.07	18.513	9.72	21187.19	1	1	0	tests_passed
+qwen25_coder_32b	math_01	math_reasoning	Constrained Committee Combinatorics	94	10	149.57	1.071	9.34	21187.19	0	0	0	math_mismatch
+qwen25_coder_32b	math_02	math_reasoning	Cluster Goodput Token Volume	126	12	146.18	1.282	9.36	21187.19	0	0	0	math_mismatch
+qwen25_coder_32b	math_03	math_reasoning	Bayesian Anomaly Alert Precision	126	11	148.53	1.169	9.41	21187.19	0	0	0	math_mismatch
+qwen25_coder_32b	math_04	math_reasoning	Modular Exponentiation Remainder	72	8	147.51	0.859	9.31	21187.19	0	0	0	math_mismatch
+qwen25_coder_32b	inst_01	instruction_following	Strict 5-Line A100 KV-Cache Checklist	168	78	158.9	8.071	9.66	21187.19	1	1	0	constraints_ok
+qwen25_coder_32b	inst_02	instruction_following	Strict 4-Line Zero-Downtime Rollout Protocol	138	46	153.47	4.725	9.74	21187.19	1	1	0	constraints_ok
+qwen25_coder_32b	inst_03	instruction_following	Strict 3-Line Serving Telemetry Glossary	150	43	156.0	4.445	9.67	21187.19	1	1	0	constraints_ok
+qwen25_coder_32b	inst_04	instruction_following	ZH Strict 4-Line NF4 Quantization Summary	171	88	154.63	8.942	9.84	21187.19	1	1	0	constraints_ok
+deepseek_r1_32b	json_01	json_extraction	EN Cloud Incident Postmortem Schema	235	355	160.5	36.072	9.84	21187.19	0	1	1	recovered_think_fence
+deepseek_r1_32b	json_02	json_extraction	EN Cloud Invoice Arithmetic Reconciliation	189	530	155.22	53.771	9.86	21187.19	0	0	1	invalid_or_mismatched_json
+deepseek_r1_32b	json_03	json_extraction	ZH Enterprise GPU Procurement Contract	218	369	155.42	37.825	9.76	21187.19	0	1	1	recovered_think_fence
+deepseek_r1_32b	json_04	json_extraction	Bilingual Release Security Audit Extraction	183	327	161.22	33.431	9.78	21187.19	0	1	1	recovered_think_fence
+deepseek_r1_32b	code_01	code_generation	LRU Cache with Explicit Per-Key TTL	178	640	156.2	65.019	9.84	21187.19	0	0	0	AssertionError:['SyntaxError: unterminated string literal (detected at line 1)']
+deepseek_r1_32b	code_02	code_generation	Lexicographical Topological Build Resolver	115	640	144.79	65.373	9.79	21187.19	0	0	0	AssertionError:['SyntaxError: unterminated string literal (detected at line 1)']
+deepseek_r1_32b	code_03	code_generation	Weighted Interval Scheduling (O(N log N) DP)	134	640	158.72	65.15	9.82	21187.19	0	0	0	AssertionError:['SyntaxError: unterminated string literal (detected at line 5)']
+deepseek_r1_32b	code_04	code_generation	Exact Sliding-Window Medians	102	640	147.75	65.492	9.77	21187.19	0	0	0	AssertionError:['SyntaxError: unterminated string literal (detected at line 3)']
+deepseek_r1_32b	math_01	math_reasoning	Constrained Committee Combinatorics	71	640	145.54	65.129	9.83	21187.19	0	0	1	math_mismatch
+deepseek_r1_32b	math_02	math_reasoning	Cluster Goodput Token Volume	103	591	148.31	60.758	9.73	21187.19	0	1	1	math_ok
+deepseek_r1_32b	math_03	math_reasoning	Bayesian Anomaly Alert Precision	103	640	142.19	66.185	9.67	21187.19	0	0	0	math_mismatch
+deepseek_r1_32b	math_04	math_reasoning	Modular Exponentiation Remainder	49	640	145.5	65.407	9.78	21187.19	0	0	0	math_mismatch
+deepseek_r1_32b	inst_01	instruction_following	Strict 5-Line A100 KV-Cache Checklist	145	586	154.15	60.43	9.7	21187.19	0	1	1	constraints_ok
+deepseek_r1_32b	inst_02	instruction_following	Strict 4-Line Zero-Downtime Rollout Protocol	115	367	145.47	38.056	9.64	21187.19	0	1	1	constraints_ok
+deepseek_r1_32b	inst_03	instruction_following	Strict 3-Line Serving Telemetry Glossary	127	495	144.32	51.146	9.68	21187.19	0	1	1	constraints_ok
+deepseek_r1_32b	inst_04	instruction_following	ZH Strict 4-Line NF4 Quantization Summary	148	390	161.13	40.396	9.65	21187.19	0	1	1	constraints_ok
+llama33_70b	json_01	json_extraction	EN Cloud Incident Postmortem Schema	247	81	326.9	10.527	7.69	41111.19	1	1	0	strict_json_ok
+llama33_70b	json_02	json_extraction	EN Cloud Invoice Arithmetic Reconciliation	205	199	320.34	25.72	7.74	41111.19	0	0	0	invalid_or_mismatched_json
+llama33_70b	json_03	json_extraction	ZH Enterprise GPU Procurement Contract	248	70	325.76	9.211	7.6	41111.19	0	0	0	invalid_or_mismatched_json
+llama33_70b	json_04	json_extraction	Bilingual Release Security Audit Extraction	207	68	323.09	9.157	7.43	41111.19	1	1	0	strict_json_ok
+llama33_70b	code_01	code_generation	LRU Cache with Explicit Per-Key TTL	208	283	322.06	36.915	7.67	41111.19	0	1	0	tests_passed
+llama33_70b	code_02	code_generation	Lexicographical Topological Build Resolver	145	189	313.81	24.858	7.6	41111.19	0	1	0	tests_passed
+llama33_70b	code_03	code_generation	Weighted Interval Scheduling (O(N log N) DP)	164	178	314.78	23.305	7.64	41111.19	0	0	0	AssertionError:['AssertionError']
+llama33_70b	code_04	code_generation	Exact Sliding-Window Medians	132	119	306.75	15.558	7.65	41111.19	0	1	0	tests_passed
+llama33_70b	math_01	math_reasoning	Constrained Committee Combinatorics	101	384	281.1	49.969	7.68	41111.19	0	0	0	math_mismatch
+llama33_70b	math_02	math_reasoning	Cluster Goodput Token Volume	126	331	286.01	43.166	7.67	41111.19	0	1	0	math_ok
+llama33_70b	math_03	math_reasoning	Bayesian Anomaly Alert Precision	132	384	306.16	50.127	7.66	41111.19	0	0	0	math_mismatch
+llama33_70b	math_04	math_reasoning	Modular Exponentiation Remainder	73	7	276.36	1.063	6.59	41111.19	0	0	0	math_mismatch
+llama33_70b	inst_01	instruction_following	Strict 5-Line A100 KV-Cache Checklist	172	56	316.3	7.356	7.61	41111.19	1	1	0	constraints_ok
+llama33_70b	inst_02	instruction_following	Strict 4-Line Zero-Downtime Rollout Protocol	144	35	312.89	4.807	7.28	41111.19	1	1	0	constraints_ok
+llama33_70b	inst_03	instruction_following	Strict 3-Line Serving Telemetry Glossary	156	27	314.03	3.711	7.28	41111.19	1	1	0	constraints_ok
+llama33_70b	inst_04	instruction_following	ZH Strict 4-Line NF4 Quantization Summary	195	137	319.54	17.97	7.62	41111.19	1	1	0	constraints_ok
+qwen25_72b	json_01	json_extraction	EN Cloud Incident Postmortem Schema	258	88	387.44	11.9	7.4	42779.19	1	1	0	strict_json_ok
+qwen25_72b	json_02	json_extraction	EN Cloud Invoice Arithmetic Reconciliation	212	70	327.41	9.48	7.38	42779.19	0	0	0	invalid_or_mismatched_json
+qwen25_72b	json_03	json_extraction	ZH Enterprise GPU Procurement Contract	241	73	331.94	9.843	7.42	42779.19	0	0	0	invalid_or_mismatched_json
+qwen25_72b	json_04	json_extraction	Bilingual Release Security Audit Extraction	206	80	326.71	10.74	7.45	42779.19	1	1	0	strict_json_ok
+qwen25_72b	code_01	code_generation	LRU Cache with Explicit Per-Key TTL	201	289	327.55	38.503	7.51	42779.19	0	1	0	tests_passed
+qwen25_72b	code_02	code_generation	Lexicographical Topological Build Resolver	138	228	314.56	30.3	7.52	42779.19	1	1	0	tests_passed
+qwen25_72b	code_03	code_generation	Weighted Interval Scheduling (O(N log N) DP)	157	120	319.2	16.079	7.46	42779.19	0	0	0	AssertionError:['SyntaxError: invalid syntax']
+qwen25_72b	code_04	code_generation	Exact Sliding-Window Medians	125	142	288.09	19.042	7.46	42779.19	1	1	0	tests_passed
+qwen25_72b	math_01	math_reasoning	Constrained Committee Combinatorics	94	9	282.25	1.337	6.73	42779.19	0	0	0	math_mismatch
+qwen25_72b	math_02	math_reasoning	Cluster Goodput Token Volume	126	13	288.24	1.893	6.87	42779.19	0	0	0	math_mismatch
+qwen25_72b	math_03	math_reasoning	Bayesian Anomaly Alert Precision	126	11	287.65	1.609	6.84	42779.19	0	0	0	math_mismatch
+qwen25_72b	math_04	math_reasoning	Modular Exponentiation Remainder	72	8	277.19	1.2	6.67	42779.19	0	0	0	math_mismatch
+qwen25_72b	inst_01	instruction_following	Strict 5-Line A100 KV-Cache Checklist	168	96	320.48	12.803	7.5	42779.19	1	1	0	constraints_ok
+qwen25_72b	inst_02	instruction_following	Strict 4-Line Zero-Downtime Rollout Protocol	138	64	314.26	8.574	7.46	42779.19	1	1	0	constraints_ok
+qwen25_72b	inst_03	instruction_following	Strict 3-Line Serving Telemetry Glossary	150	78	315.73	10.391	7.51	42779.19	0	0	0	word_count:61>60
+qwen25_72b	inst_04	instruction_following	ZH Strict 4-Line NF4 Quantization Summary	171	120	321.25	15.99	7.5	42779.19	1	1	0	constraints_ok
+mistral_large_123b	json_01	json_extraction	EN Cloud Incident Postmortem Schema	273	133	649.66	19.411	6.85	65579.19	0	1	0	recovered_think_fence
+mistral_large_123b	json_02	json_extraction	EN Cloud Invoice Arithmetic Reconciliation	216	114	541.31	16.76	6.8	65579.19	0	0	0	invalid_or_mismatched_json
+mistral_large_123b	json_03	json_extraction	ZH Enterprise GPU Procurement Contract	301	99	658.47	14.782	6.7	65579.19	0	0	0	invalid_or_mismatched_json
+mistral_large_123b	json_04	json_extraction	Bilingual Release Security Audit Extraction	231	112	546.13	16.272	6.88	65579.19	0	1	0	recovered_think_fence
+mistral_large_123b	code_01	code_generation	LRU Cache with Explicit Per-Key TTL	207	364	541.1	51.882	7.02	65579.19	0	1	0	tests_passed
+mistral_large_123b	code_02	code_generation	Lexicographical Topological Build Resolver	131	340	528.98	48.668	6.99	65579.19	0	1	0	tests_passed
+mistral_large_123b	code_03	code_generation	Weighted Interval Scheduling (O(N log N) DP)	155	258	536.03	37.326	6.91	65579.19	0	0	0	AssertionError:['AssertionError']
+mistral_large_123b	code_04	code_generation	Exact Sliding-Window Medians	121	215	479.15	31.102	6.91	65579.19	0	0	0	AssertionError:['NotImplementedError: use ``sl.add(value)`` instead']
+mistral_large_123b	math_01	math_reasoning	Constrained Committee Combinatorics	76	384	472.37	54.728	7.02	65579.19	0	0	0	math_mismatch
+mistral_large_123b	math_02	math_reasoning	Cluster Goodput Token Volume	112	15	476.22	2.422	6.19	65579.19	0	0	0	math_mismatch
+mistral_large_123b	math_03	math_reasoning	Bayesian Anomaly Alert Precision	114	384	476.42	54.189	7.09	65579.19	0	0	0	math_mismatch
+mistral_large_123b	math_04	math_reasoning	Modular Exponentiation Remainder	53	12	392.13	1.929	6.22	65579.19	0	0	0	math_mismatch
+mistral_large_123b	inst_01	instruction_following	Strict 5-Line A100 KV-Cache Checklist	162	85	535.23	12.297	6.91	65579.19	1	1	0	constraints_ok
+mistral_large_123b	inst_02	instruction_following	Strict 4-Line Zero-Downtime Rollout Protocol	130	62	528.19	9.007	6.88	65579.19	1	1	0	constraints_ok
+mistral_large_123b	inst_03	instruction_following	Strict 3-Line Serving Telemetry Glossary	138	67	531.66	9.759	6.87	65579.19	1	1	0	constraints_ok
+mistral_large_123b	inst_04	instruction_following	ZH Strict 4-Line NF4 Quantization Summary	205	139	540.18	20.048	6.93	65579.19	1	1	0	constraints_ok
+qwen25_32b_bf16	json_01	json_extraction	EN Cloud Incident Postmortem Schema	258	97	117.78	6.901	14.06	64955.19	1	1	0	strict_json_ok
+qwen25_32b_bf16	json_02	json_extraction	EN Cloud Invoice Arithmetic Reconciliation	212	77	88.46	5.407	14.24	64955.19	0	0	0	invalid_or_mismatched_json
+qwen25_32b_bf16	json_03	json_extraction	ZH Enterprise GPU Procurement Contract	241	73	90.58	5.126	14.24	64955.19	0	0	0	invalid_or_mismatched_json
+qwen25_32b_bf16	json_04	json_extraction	Bilingual Release Security Audit Extraction	206	70	88.24	4.97	14.08	64955.19	1	1	0	strict_json_ok
+qwen25_32b_bf16	code_01	code_generation	LRU Cache with Explicit Per-Key TTL	201	259	87.38	18.196	14.23	64955.19	0	1	0	tests_passed
+qwen25_32b_bf16	code_02	code_generation	Lexicographical Topological Build Resolver	138	204	84.09	14.352	14.21	64955.19	0	1	0	tests_passed
+qwen25_32b_bf16	code_03	code_generation	Weighted Interval Scheduling (O(N log N) DP)	157	218	84.52	15.387	14.17	64955.19	0	0	0	AssertionError:['AssertionError']
+qwen25_32b_bf16	code_04	code_generation	Exact Sliding-Window Medians	125	168	78.75	11.92	14.09	64955.19	0	1	0	tests_passed
+qwen25_32b_bf16	math_01	math_reasoning	Constrained Committee Combinatorics	94	10	79.05	0.711	14.06	64955.19	0	0	0	math_mismatch
+qwen25_32b_bf16	math_02	math_reasoning	Cluster Goodput Token Volume	126	13	79.74	0.941	13.81	64955.19	0	0	0	math_mismatch
+qwen25_32b_bf16	math_03	math_reasoning	Bayesian Anomaly Alert Precision	126	11	79.65	0.789	13.95	64955.19	1	1	0	math_ok
+qwen25_32b_bf16	math_04	math_reasoning	Modular Exponentiation Remainder	72	8	80.11	0.576	13.89	64955.19	0	0	0	math_mismatch
+qwen25_32b_bf16	inst_01	instruction_following	Strict 5-Line A100 KV-Cache Checklist	168	110	84.68	7.767	14.16	64955.19	1	1	0	constraints_ok
+qwen25_32b_bf16	inst_02	instruction_following	Strict 4-Line Zero-Downtime Rollout Protocol	138	50	82.98	3.565	14.02	64955.19	1	1	0	constraints_ok
+qwen25_32b_bf16	inst_03	instruction_following	Strict 3-Line Serving Telemetry Glossary	150	59	84.34	4.235	13.93	64955.19	1	1	0	constraints_ok
+qwen25_32b_bf16	inst_04	instruction_following	ZH Strict 4-Line NF4 Quantization Summary	171	131	88.48	9.37	13.98	64955.19	1	1	0	constraints_ok
